@@ -219,6 +219,9 @@ export class AsrEngine {
   // —— 翻译自测 ——
   private translateTestResolver: ((r: TranslateTestResult) => void) | null = null;
   private translateTestTimer: any = null;
+  /** 测试期间由**测试自己创建**的 worker 实例。取消测试时只允许 terminate 它，
+   *  不能 terminate 已被会话接管的 worker（否则整场会话永久静默丢译）。 */
+  private testWorker: Worker | null = null;
   private testOwnedWorker = false;
 
   constructor(opts: EngineOptions) {
@@ -629,7 +632,10 @@ export class AsrEngine {
         this.sink.toPanel({ type: 'TRANSLATION_FINAL', text, seq: job.seq });
         this.finalDoneBySeq.add(job.seq);   // 只有这里标记"定稿已交付"（见字段说明）
       }
-      this.log(`[译] 交付 seq=${job.seq}/${job.kind} → "${String(text).slice(0, 30)}"`);
+      // 不打印译文内容：跟句模式下每秒数条，既会把 500 条日志环形缓冲冲空（用户真正
+      // 要查的"翻译出错/缺模型"被挤掉），也会把用户语音内容镜像进 storage.session。
+      // 流式交付完全不打日志；定稿只留序号，排障足够。
+      if (job.kind !== 'stream') this.log(`[译] 定稿已交付 seq=${job.seq}`);
     } else if (m.reason === 'no-model' && !this.translateWarned) {
       this.translateWarned = true;
       // 保留发布页地址：用户没有其它自助恢复途径，日志是唯一告知渠道（扩展侧原文如此）
@@ -782,7 +788,14 @@ export class AsrEngine {
   }
 
   private ensureTranslateWorker() {
-    if (this.translateWorker || !this.translateEnabled) return;
+    if (!this.translateEnabled) return;
+    // 会话一旦启用翻译，就接管当前 worker：哪怕它原本是「测试翻译」临时创建的，此后
+    // 也属于会话。清理必须放在这里（init / setTranslationLive / 模型导入都会经过），
+    // 只放在 init 的 translateEnabled 分支会漏掉"运行中才打开翻译"的路径——那时取消
+    // 测试仍会 terminate 正在服务会话的 worker，整场翻译永久静默。
+    this.testOwnedWorker = false;
+    this.testWorker = null;
+    if (this.translateWorker) return;
     try {
       this.createTranslateWorker();
     } catch (e) {
@@ -797,6 +810,7 @@ export class AsrEngine {
         try {
           this.createTranslateWorker();
           this.testOwnedWorker = true;
+          this.testWorker = this.translateWorker;
         } catch (e) {
           resolve({ ok: false, error: 'worker-create-fail' });
           return;
@@ -805,6 +819,7 @@ export class AsrEngine {
         // 复用会话自己的 worker：它不属于测试，取消测试时绝不能 terminate 掉
         // （否则正在跑的会话从此静默丢译，且没有任何报错）。
         this.testOwnedWorker = false;
+        this.testWorker = null;
       }
       this.translateTestResolver = resolve;
       // 把「翻译来源」配置推给 worker（测试按钮也要测**当前来源**：选 API 就测 API）
@@ -819,7 +834,10 @@ export class AsrEngine {
   }
 
   cancelTranslateTest() {
-    if (this.testOwnedWorker && this.translateWorker) {
+    // 只 terminate「测试创建、且当前仍是同一实例」的 worker。测试期间会话可能已经开始
+    // 并复用了这只 worker（init 会把归属字段清掉），此时杀它不是取消测试，而是把整场
+    // 会话的翻译链路打断 —— 后续 translateStream/Final 会因 !translateWorker 永久静默。
+    if (this.testOwnedWorker && this.translateWorker && this.translateWorker === this.testWorker) {
       this.resetTranslationState();
       this.translateWorker.terminate();
       this.translateWorker = null;
@@ -829,6 +847,10 @@ export class AsrEngine {
 
   private finishTranslateTest(r: TranslateTestResult) {
     if (this.translateTestTimer) { clearTimeout(this.translateTestTimer); this.translateTestTimer = null; }
+    // 测试结束（成功/失败/超时/取消）后，这只 worker 不再带"测试专属"身份：
+    // 之后要么被会话复用，要么闲挂着等待下一次测试，取消都不该再杀它。
+    this.testOwnedWorker = false;
+    this.testWorker = null;
     if (this.translateTestResolver) {
       const cb = this.translateTestResolver;
       this.translateTestResolver = null;

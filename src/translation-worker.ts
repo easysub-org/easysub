@@ -228,6 +228,16 @@ async function translate(text: string, direction: 'auto' | 'zh-en' | 'en-zh', ma
 }
 
 let msgId = 0;
+// 串行链：worker 里每条 TRANSLATE 都起独立 async，会并发跑两次生成（共用同一
+// onnx session → 输出错乱）或并发加载两次 216MB 模型（内存翻倍）。引擎侧虽有
+// "一次一条在途"，但 25s 看门狗放弃后重投、以及「测试翻译」与在途任务并存都会打破它。
+// worker 自己兜底：严格按到达顺序一条一条跑。
+let workChain: Promise<void> = Promise.resolve();
+// 单条任务上限：串行链最怕"一条永不 settle"——IDB open 被 blocked、模型加载挂死时
+// 后续所有翻译会永久排队且没有报错。到点按失败回包，让引擎按既有退避继续排队。
+// 已知折衷：transformers.js / IndexedDB 没有取消接口，超时只能"不再等"而不能终止在途
+// 推理；若它之后仍完成，可能与下一条并发（60s 已覆盖正常模型加载，超时基本等于真卡死）。
+const TRANSLATE_JOB_TIMEOUT_MS = 60000;
 
 self.onmessage = (e: MessageEvent) => {
   const msg = e.data || {};
@@ -265,9 +275,18 @@ self.onmessage = (e: MessageEvent) => {
   const epoch = msg.epoch;
   // gen：offscreen 会话代次，原样回传供回包对账（挡跨会话撞号回包）。
   const gen = msg.gen;
-  (async () => {
+  workChain = workChain.then(async () => {
+    let timeoutTimer: any = null;
     try {
-      const text = await translate(String(msg.text ?? ''), msg.direction || 'auto', msg.maxNewTokens ?? 128);
+      const text = await Promise.race([
+        translate(String(msg.text ?? ''), msg.direction || 'auto', msg.maxNewTokens ?? 128),
+        new Promise<never>((_resolve, reject) => {
+          timeoutTimer = setTimeout(
+            () => reject(new Error(`翻译处理超时（>${Math.round(TRANSLATE_JOB_TIMEOUT_MS / 1000)} 秒）：模型加载或推理卡住`)),
+            TRANSLATE_JOB_TIMEOUT_MS,
+          );
+        }),
+      ]);
       postMessage({
         type: 'TRANSLATION', id, kind, seq, epoch, gen,
         text, ok: text != null,
@@ -278,6 +297,8 @@ self.onmessage = (e: MessageEvent) => {
       });
     } catch (err: any) {
       postMessage({ type: 'TRANSLATION', id, kind, seq, epoch, gen, text: null, ok: false, reason: 'error', error: err?.message || String(err), test: msg.test });
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
     }
-  })();
+  }).catch(() => { /* 单条失败不能断掉后续队列 */ });
 };

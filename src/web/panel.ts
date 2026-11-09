@@ -85,9 +85,13 @@ function parkedRect(): ParkRect | null {
   const availW = scr.availWidth || scr.width;
   const availH = scr.availHeight || scr.height;
   if (!availW || !availH) return null;
+  // 多显示器：availWidth/Height 是"窗口所在那块屏"的尺寸，而 moveTo 用整个虚拟桌面
+  // 坐标；不加 availLeft/availTop 会把面板挪到主屏右上角（副屏用户会以为窗口跑丢了）。
+  const ox = (scr as any).availLeft ?? 0;
+  const oy = (scr as any).availTop ?? 0;
   const w = Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_PARKED_WIDTH, availW));
   const h = Math.max(PANEL_MIN_HEIGHT, Math.min(PANEL_PARKED_HEIGHT, availH));
-  return { x: Math.max(0, availW - w - PANEL_PARK_MARGIN), y: PANEL_PARK_MARGIN, w, h };
+  return { x: Math.max(ox, ox + availW - w - PANEL_PARK_MARGIN), y: oy + PANEL_PARK_MARGIN, w, h };
 }
 
 function currentRect(): ParkRect {
@@ -117,7 +121,7 @@ async function parkedOk(r: ParkRect): Promise<boolean> {
 // 代劳时顺带把"原尺寸"也交给它记住：这样用户若直接关掉字幕浮窗（会话随之结束），
 // 浮窗会在自己消失前把面板还原——否则面板永远卡在右上角的小窗里（它自己挪不动，
 // 而唯一能替它挪的对端已经没了）。
-async function parkPanelWindow(): Promise<void> {
+async function parkPanelWindow(restoreOverride?: ParkRect): Promise<void> {
   if (parked) return;
   const rect = parkedRect();
   if (!rect) return;
@@ -127,8 +131,10 @@ async function parkPanelWindow(): Promise<void> {
   const gen = ++parkGen;
   const stale = () => gen !== parkGen;
   // 半途作废时的自行还原：本页挪得动就挪回来，挪不动时请浮窗代劳（与 restorePanelWindow 同路）
+  // 浮窗 F5 后重新让位时，旧文档可能已经把面板还原成大窗；此时 currentRect() 是还原后
+  // 的几何，正好可作"原尺寸"。但若还原只成功了一半，用调用方保留的原始几何更可靠。
+  const before = restoreOverride ?? currentRect();
   const undo = () => { applyRect(window, before); sendToPeer({ type: '__park_host', rect: before, restore: null }); };
-  const before = currentRect();
   applyRect(window, rect);
   if (await parkedOk(rect)) {
     if (stale()) { undo(); return; }
@@ -176,6 +182,25 @@ function markParked(before: ParkRect) {
   resetWebNote();
 }
 
+// 字幕浮窗刷新/重新握手后的让位自愈：
+//   · 旧文档 pagehide 可能已把面板几何还原（"面板自己挪不动、由浮窗代挪"的路径）；
+//   · 那条 __subtitle_closed 消息也可能在卸载竞态里丢失。
+// 所以不能只依赖任一信号——在新文档握手成功时再看一眼：本应处于让位态（parked）却
+// 已经不在右上角小窗，就补一次让位。首次会话 parked=false，不会误触发。
+function reparkAfterSubtitleReconnect() {
+  if (!parked || !isSessionActive() || !subtitleWantOpen) return;
+  const target = parkedRect();
+  const stillParked = !!target
+    && Math.abs(window.outerWidth - target.w) <= PARK_TOLERANCE
+    && Math.abs(window.outerHeight - target.h) <= PARK_TOLERANCE
+    && Math.abs(window.screenX - target.x) <= PARK_TOLERANCE * 2
+    && Math.abs(window.screenY - target.y) <= PARK_TOLERANCE * 2;
+  if (stillParked) return;
+  const prevRestore = restoreGeom;   // 保住原始几何，避免二次让位把"原尺寸"记成小窗
+  parked = false;
+  void parkPanelWindow(prevRestore ?? undefined);
+}
+
 function restorePanelWindow() {
   // 作废在途的让位：它可能在"停止"之后才走完（跨 160ms 校验 + 最多 3s 等对端），
   // 那时它会把面板挪成小窗并记账，而归还流程早已跑完——面板就再也回不来了。
@@ -205,15 +230,25 @@ function closeSubtitleWindowNow() {
 }
 
 function openSubtitleWindow(): Window | null {
-  const existing = onSubtitleWindowRef();
-  if (existing && !existing.closed) { existing.focus(); return existing; }
+  let existing = onSubtitleWindowRef();
+  // 坑：只判 `!closed` 会复用一个**被用户导航到别的网址**的旧窗口——它已不再显示字幕，
+  // 会话起来也会 8 秒后被 onPeerLost 判成显示端丢失而自杀。host 已提供"仍停在
+  // subtitle.html"的判定，这里必须用；不可用就关掉重建。
+  if (existing && !isSubtitleWindowUsable()) {
+    closeSubtitleWindowNow();
+    existing = null;
+  }
+  if (existing) { existing.focus(); return existing; }
   // 位置：屏幕底部居中。字幕的视线习惯就在下方，且与「面板停靠右上角」错开，
   // 两者互不遮挡。位置特征同尺寸一样只在 window.open 时生效，之后由用户拖动决定。
   const scr = window.screen;
   const availW = scr?.availWidth || scr?.width || 0;
   const availH = scr?.availHeight || scr?.height || 0;
-  const left = availW ? Math.max(0, Math.round((availW - SUBTITLE_WIN_WIDTH) / 2)) : null;
-  const top = availH ? Math.max(0, availH - SUBTITLE_WIN_HEIGHT - 60) : null;
+  // 多显示器：开窗坐标同样是整个虚拟桌面坐标，必须加上当前屏的 availLeft/availTop。
+  const ox = (scr as any)?.availLeft ?? 0;
+  const oy = (scr as any)?.availTop ?? 0;
+  const left = availW ? Math.max(ox, ox + Math.round((availW - SUBTITLE_WIN_WIDTH) / 2)) : null;
+  const top = availH ? Math.max(oy, oy + availH - SUBTITLE_WIN_HEIGHT - 60) : null;
   const pos = (left != null && top != null) ? `left=${left},top=${top},` : '';
   const w = window.open(
     // 配对号走 URL：浮窗打开时第一个脚本就读它，双方此后只认自己的对号
@@ -251,6 +286,9 @@ initChannel('panel', (msg) => handleFromSubtitle(msg), () => {
   // 顺带补当前句：浮窗刚开/刚刷新时字幕区是空的，不补这一段要等用户说下一句才有字
   //（扩展侧由 background 在开窗后发 RESEND_CURRENT_TEXT，Web 版由这里对应）。
   resendCurrentText();
+  // 若本场会话本应让位、但 F5 已把面板几何还原（或 __subtitle_closed 在卸载竞态中
+  // 丢了），趁新文档握手成功补一次让位。
+  reparkAfterSubtitleReconnect();
 });
 
 // 对端（字幕浮窗）失联：浮窗被手动导航到别的网址、或被浏览器丢弃时，同源通道随之消失。
@@ -275,6 +313,13 @@ setSessionLifecycleHooks({
   },
   onSessionStopped() {
     restorePanelWindow();
+    // 停止时窗口关闭后，通道要立刻忘掉"对端还在"：否则 8 秒心跳窗口内再点开始，
+    // waitForPeer 会误判对端在线，把让位请求发给还没握手的新浮窗（被吞）→ 不再让位
+    // 并误报"浏览器不允许挪窗口"。
+    resetPeerSeen();
+  },
+  onSubtitleReloaded() {
+    reparkAfterSubtitleReconnect();
   },
   notice(level, message) {
     // 采集时面板窗口会被让开、用户看到的是字幕浮窗 —— 原因必须送到那里（与扩展一致）

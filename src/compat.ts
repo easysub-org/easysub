@@ -208,10 +208,15 @@ function fillCompatModal(report: CompatReport, lang: string): void {
     el.textContent += '\n' + tSync(lang, 'compatMobileNote');
   }
   // 检查明细：按 必须/重要/建议 分组；通过=✓（绿），重要/必须失败=✗（红），建议失败=!（琥珀）
+  // 坑：checks 的构造顺序里 blocker/important/advice 是交错的（Offscreen 在 important 后，
+  // Mobile 在 advice 后，Headers 恒在末尾），而下面只按"相邻级别变化"插组头——不排序会
+  // 出现两个「必须」、两个「重要」，响应头还孤零零挂在「建议」后面。
+  const LEVEL_ORDER: Record<CheckLevel, number> = { blocker: 0, important: 1, advice: 2 };
+  const checks = [...report.checks].sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level]);
   const list = document.getElementById('compatList')!;
   list.innerHTML = '';
   let lastLevel: CheckLevel | null = null;
-  for (const c of report.checks) {
+  for (const c of checks) {
     if (c.level !== lastLevel) {
       const g = document.createElement('div');
       g.className = 'compat-group';

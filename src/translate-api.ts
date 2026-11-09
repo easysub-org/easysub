@@ -93,6 +93,9 @@ export function normalizeChatUrl(base: string): string {
       /^10(\.\d+){3}$/.test(host) ||                                 // RFC1918
       /^192\.168(\.\d+){2}$/.test(host) ||
       /^172\.(1[6-9]|2\d|3[01])(\.\d+){2}$/.test(host) ||
+      // 100.64.0.0/10：运营商级 NAT（CGNAT）与 Tailscale 默认 IPv4 段。
+      // 漏掉它会把 `100.x.y.z:11434` 判成公网 → 强制 https → 明文 Ollama 必连不上。
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])(\.\d+){2}$/.test(host) ||
       // 盲审 M2：IPv6 链路本地 fe80::/10 与 ULA fc00::/7（含 Tailscale 的 fd7a:…）
       /^(fe80|fc|fd)[0-9a-f:]*$/.test(host) ||
       // 单标签主机名（`ollama`、`nas`、`myserver`）：公网 API 不可能只有一个标签，按内网处理

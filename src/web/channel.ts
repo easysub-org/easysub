@@ -133,6 +133,10 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
   // 或用户手写地址打开的另一份 subtitle.html，都会在同一频道里广播——不过滤的话
   // 别人的"停止/关窗"会停掉本场会话，两边字幕也会互串。
   // 本端没有配对号（旧版页面/手工打开的浮窗）时不隔离，保持宽松兼容。
+  // 注意：**不要**放宽成"对端 pair 为空也接受"——那样手写打开的空 pair 浮窗会满足
+  // hasPeer()，让位请求会被发给一个 window.opener 为 null、改不动面板的窗口，最终误报
+  // "浏览器不允许挪窗口"；它的 STOP/LOCK/__subtitle_closed 还会打到同源每一个面板。
+  // 手写打开 subtitle.html 属于无配对孤儿窗口（无面板可归属），维持原严格判定更安全。
   const pairedWithUs = (p: unknown) => !pairId || p === pairId;
 
   if (typeof BroadcastChannel !== 'undefined') {

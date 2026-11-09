@@ -82,6 +82,12 @@ export class Overlay {
   private reviewOpen = false;
   private reviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private _lang = 'zh_CN';
+  /** 是否已收到运行中的 SET_LANG（面板切语言）。收到后 create() 的异步语言读取不能再覆盖它
+   *  —— 那次读取是更早发起的，resolve 时可能带回旧语言。 */
+  private _langFromMessage = false;
+  /** 当前字幕行显示的是哪条状态文案（STATUS_TEXT 的 key）。语言中途切换时用它重译；
+   *  一旦有真实字幕/状态被清除就置空，避免把已显示的字幕重新盖成"正在等待音频"。 */
+  private _statusKey = '';
   /** 常驻提示元素（助手暂停/掉线/采集失败的**原因**）。 */
   private noticeEl: HTMLDivElement | null = null;
   private _lookbackEnabled = true;
@@ -206,7 +212,8 @@ export class Overlay {
     this.textEl = document.createElement('div');
     storage.get(['tmspeech_prefs', 'tmspeech_lang']).then(r => {
       const prefs = (r['tmspeech_prefs'] as any) || {};
-      this._lang = (r['tmspeech_lang'] as string) || 'zh_CN';
+      // 若期间已收到 SET_LANG，保留更新的语言（这次 storage 读取可能早于切换发起）。
+      if (!this._langFromMessage) this._lang = (r['tmspeech_lang'] as string) || 'zh_CN';
       const fs = prefs.fontSize || 36;
       // 字幕文字阴影随外观模式走：outline 模式靠多向描边阴影保证任意背景可读
       const baseStyle = `color:#fff;font-size:${fs}px;font-weight:600;line-height:1.4;text-shadow:${this.subtitleShadow()};word-break:break-word;`;
@@ -299,16 +306,36 @@ export class Overlay {
     if (this.saveTimer) clearTimeout(this.saveTimer);
   }
 
+  /** 运行时语言切换（面板切语言后经宿主扇出）：刷新叠层内所有静态文案。
+   *  以前语言只在 create()/init() 时读一次，会话中途切换会让状态文案、回看空态、
+   *  延迟提示、按钮 title 停在旧语言，直到关掉浮窗重开。 */
+  setLanguage(lang: string) {
+    if (!lang || lang === this._lang) return;
+    this._lang = lang;
+    this._langFromMessage = true;
+    if (this.reviewBtn) this.reviewBtn.setAttribute('aria-label', tSync(lang, 'transcript'));
+    if (this.noticeEl) this.noticeEl.title = tSync(lang, 'noticeDismiss');
+    // 只在当前显示的是"状态文案"时重译（真实字幕/译文不能被覆盖）
+    if (this._statusKey) this.setText(tSync(lang, this._statusKey));
+    if (this.reviewOpen) this.renderReviewPanel();
+    this.renderLatency();
+  }
+
   // 外部入口：处理来自 background 的显示消息（内容页与悬浮窗共用同一套协议）
   handle(msg: any) {
     switch (msg?.type) {
       case 'PING':
         break;
+      case 'SET_LANG':
+        this.setLanguage(String(msg.lang || ''));
+        break;
       case 'OVERLAY_TEXT':
+        this._statusKey = '';
         this.setOverlayText(msg.prev || '', msg.current || '');
         break;
       case 'TEXT_CHANGED':
         // 真有字幕了 → 说明"没声音"的那条提示已经过期，撤掉（否则一直挂在顶部是噪音）
+        this._statusKey = '';
         if (msg.text) this.clearNotice();
         this.setText(msg.text);
         break;
@@ -321,7 +348,8 @@ export class Overlay {
         // 状态文案（正在加载模型 / 正在等待音频 / 请选择共享屏幕）与字幕文本分流：
         // 只写当前字幕行，会被随后的真实字幕自然覆盖；不进回看缓冲、不参与译文绑定。
         // key 为空表示"清除状态"（例如音频已拿到、接下来就该出字了）。
-        this.setText(msg.key ? tSync(this._lang, msg.key) : '');
+        this._statusKey = msg.key ? String(msg.key) : '';
+        this.setText(this._statusKey ? tSync(this._lang, this._statusKey) : '');
         break;
       case 'SENTENCE_DONE':
         // 坑：只收 SENTENCE_DONE 的终版文本入回看缓冲；流式 TEXT_CHANGED 是中间态，

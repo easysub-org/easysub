@@ -140,9 +140,24 @@ function lowercased(text: string): string {
   })
 }
 
+// 标点模型推理是 WASM 同步调用，长句/内存紧张时可能抛异常。以前这里没有兜底：
+// 一次抛错会让 handleTextChanged 的延迟回调未捕获、handleSentenceDone 整句丢失
+//（既不出 SENTENCE_DONE，也不入库/翻译），而 README 承诺的降级只覆盖"模型加载失败"。
+// 失败时回退到下面的规则标点，保证每句仍有标点、绝不丢句。
+let punctWarned = false
+
 export function addPunctuation(text: string): string {
   const p = (window as any).__punctuator
-  if (p) return p.addPunct(text.trim())
+  if (p) {
+    try {
+      return p.addPunct(text.trim())
+    } catch (e) {
+      if (!punctWarned) {
+        punctWarned = true
+        console.warn('[EasySub] 标点模型推理失败，本句回退规则标点:', e)
+      }
+    }
+  }
 
   const t = text.trim()
   if (!t) return t

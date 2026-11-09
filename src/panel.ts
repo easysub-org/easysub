@@ -466,6 +466,9 @@ const translateTimingRow = $('translateTimingRow');
 //: `can't access lexical declaration before initialization` + 面板所有按钮点不动。
 //: 它是**状态变量**、不从 DOM class 反推：见 applyBgMode 注释里那个"全局 .seg 选择器"真 bug。
 let translateSource: 'builtin' | 'api' = 'builtin';
+// 内置翻译模型是否已导入（IndexedDB 中是否有 opus-mt* 文件）。提示语与下方状态行共用，
+// 否则已装模型的用户仍会看到"需要下载翻译模型"（与"已就绪"自相矛盾、诱导重复下载）。
+let hasTranslateModel = false;
 const TRANSLATE_RELEASES_URL = 'https://github.com/easysub-org/easysub/releases';
 // —— ASR 模型缺失引导（nomodel 版安装包）——
 const ASR_DATA_PATH = 'wasm/sherpa-onnx-wasm-main-asr.data';
@@ -475,6 +478,12 @@ let locked = false;
 let lastStatus = 'Stopped';
 let hasStarted = false; // 是否启动过识别：区分 Hero 卡「待命」与「已停止」两种静止态
 let currentLang = 'zh_CN';
+// 「显示字幕」的用户偏好（mic 音源下勾选框会被临时锁定为开：浮窗同时是采集端，
+// 隐藏它 = 麦克风采集也没了；切回其它音源时恢复用户原来的选择，不篡改偏好）。
+let savedOverlayVisible = true;
+// 预览区当前句文本的镜像：语言切换时 applyLang 会把 #readyText 重置成"就绪"，
+// 会话运行中这会闪掉正在说的那句；TEXT_CHANGED 时更新它，Running 时按它恢复。
+let lastPreviewText = '';
 // 坑：t19 起存储契约升级为 {text, ts}（ts=Date.now()，0=legacy 无时标哨兵）——
 // 读取必须做 string→{text,ts:0} 懒归一化（bg 同款逻辑），否则 .text/.ts 是 undefined 直接炸 UI
 // seq：本会话内句序号（1 起）。仅用于实时消息流中 SENTENCE_DONE ↔ TRANSLATION_FINAL 的
@@ -495,6 +504,9 @@ requestAnimationFrame(() => {
 
 async function applyLang() {
   currentLang = await getLang();
+  // 语言切换要实时扇出到显示端（页内叠层 / 悬浮字幕窗）：它们只在创建时读一次语言，
+  // 不通知的话状态文案、回看空态、延迟提示、按钮 title 会一直停在旧语言。
+  sendToHost({ type: 'FORWARD_TO_CONTENT', payload: { type: 'SET_LANG', lang: currentLang } }).catch(() => {});
   applyLogsLang();
   applyTranslateApiLang();
   const tr = (key: string) => tSync(currentLang, key);
@@ -532,7 +544,7 @@ async function applyLang() {
   $('fontLabel').textContent = tr('font');
   $('modelInfo').textContent = tr('modelInfo');
   const rt = document.getElementById('readyText');
-  if (rt) rt.textContent = tr('ready');
+  if (rt) rt.textContent = lastStatus === 'Running' && lastPreviewText ? lastPreviewText : tr('ready');
   $('transcriptLabel').textContent = tr('transcript');
   $('copyLabel').textContent = tr('copy');
   $('clearLabel').textContent = tr('clearTranscript');
@@ -672,6 +684,11 @@ async function loadPrefs() {
     : prefs.audioSource === 'page' ? 'page'
     : (HAS_TAB_SOURCE ? 'tab' : DEFAULT_AUDIO_SOURCE);
   selSource.value = savedSource;
+  // 字幕开关必须先于 updateSourceHint 恢复：后者会按音源同步勾选态/禁用态
+  //（mic 音源下浮窗同时是采集端，不能隐藏）。键名 overlayVisible 与 START 的
+  // msg.overlayVisible 对齐；默认开（!== false）。
+  savedOverlayVisible = prefs.overlayVisible !== false;
+  chkOverlay.checked = savedOverlayVisible;
   // 坑（用户实测 bug）：这里**绝不能禁用/静默改写**不支持的音源 —— 本文件既有原则是
   // "不静默改写用户的显式选择，支持与否由 updateSourceHint 当面告知"（与 system 的处理一致）。
   // 禁用会让用户不知道发生了什么；而且 Linux 上「系统音频」本来就是可选但会给出解释的。
@@ -685,10 +702,7 @@ async function loadPrefs() {
   // 老用户 storage 里没有这两个键，首次打开即为默认开启
   chkLookback.checked = prefs.lookbackEnabled !== false;
   chkLatency.checked = prefs.latencyIndicatorEnabled !== false;
-  // 坑：字幕开关必须从 prefs 恢复——此前勾选态永远回到 HTML 默认 checked，
-  // 与上次会话的真实可见性脱节（START 时才把当次值带上，用户上次的选择丢失）。
-  // 键名 overlayVisible 与 START 消息的 msg.overlayVisible 对齐；默认开（!== false）。
-  chkOverlay.checked = prefs.overlayVisible !== false;
+  // （字幕开关已在上面的 updateSourceHint 之前恢复，见 savedOverlayVisible。）
   // 主题：白名单校验，storage 被手改成未知值时回退 cyan（body 无匹配 data-theme
   // 时 CSS 变量自然落到 :root 默认组，不会出现无色控件）
   const theme = THEMES.includes(prefs.accentTheme) ? prefs.accentTheme : DEFAULT_THEME;
@@ -755,10 +769,31 @@ function savePrefs(partial: Record<string, any>) {
   }).catch(() => {});
 }
 
+// mic 音源（仅扩展端）：浮窗同时是麦克风采集端，隐藏浮窗=采集端也消失，所以
+// 「显示字幕」在 mic 下必须锁定为开，并明确告知用户；切回其它音源时恢复用户原选择，
+// 不篡改 tmspeech_prefs.overlayVisible。Web 版麦克风在面板页采集，不受此限制。
+function syncOverlayToggleForSource() {
+  const micLocked = IS_EXTENSION && selSource.value === 'mic';
+  chkOverlay.disabled = micLocked;
+  // title 同时挂到 label：用户视线落在「显示字幕」文字上，只挂 44×24 的开关
+  // 等于没给原因（键盘/读屏也读不到）。
+  const label = document.getElementById('showSubtitles');
+  if (micLocked) {
+    chkOverlay.checked = true;
+    chkOverlay.title = tSync(currentLang, 'micOverlayForced');
+    if (label) label.title = chkOverlay.title;
+  } else {
+    chkOverlay.checked = savedOverlayVisible;
+    chkOverlay.title = '';
+    if (label) label.title = '';
+  }
+}
+
 // 音源提示与当前选择一一对应：mic 给设备指引；system 在支持的平台给选择器操作指引、
 // 在不支持的平台给「当前设备不支持」原因与替代建议。三态提示都挂在选中项上，
 // 用户选了才会看到原因——这就是「允许切换 + 选中后告知为何不行」的实现点。
 function updateSourceHint() {
+  syncOverlayToggleForSource();
   // 宿主覆盖优先（Web 版系统音频的说明与扩展不同）
   const src = selSource.value as AudioSourceId;
   const overridden = hostHooks()?.sourceHint?.(src, currentLang);
@@ -1239,8 +1274,19 @@ function setStatus(status: string, startedAt?: number) {
   // 任何会话状态推进（Running/Stopped）都终结"模型加载中"的临时态（见 setHeroLoading）
   heroLoadingKey = null;
   statusDot.className = 'status-dot ' + status;
-  btnStart.disabled = status === 'Running';
+  // 不支持扩展宿主（手机/平板无 offscreen）时，START 必须保持禁用——否则 init 里那次
+  // 禁用会被随后的 GET_STATUS('Stopped') 复位，用户点了才发现不能用。
+  btnStart.disabled = status === 'Running' || unsupportedExtensionHost;
   btnStop.disabled = status === 'Stopped';
+  // 新会话开始：清掉上一场的预览句子。TEXT_CHANGED 现在只更新当前句、不再重建容器，
+  // 不在这里清的话旧场的 `.sentence` 会残留到新会话（最多 10 条）。
+  if (status === 'Running' && lastStatus !== 'Running') {
+    textPreview.querySelectorAll('.sentence').forEach((el) => el.remove());
+    // 当前句节点也要回到初始态：否则上一场最后一句会在新会话加载期冒充"当前句"。
+    const rt = document.getElementById('readyText');
+    if (rt) rt.textContent = tSync(currentLang, 'ready');
+    lastPreviewText = '';
+  }
   // 记录当前会话态，供 chkOverlay 切换时判断"是否处于运行中"以给出对应反馈
   lastStatus = status;
   // Hero 卡联动：光晕描边 + 大状态词（待命→聆听中→已停止）+ 计时启停
@@ -2155,6 +2201,7 @@ chkOverlay.onchange = () => {
   // 坑：无论会话是否运行都要持久化——此前只在 bg 有 captureTabId 时才转发生效，
   // 未启动会话时切换是静默无效的，且重开 popup 后勾选态丢失。
   // 写入 tmspeech_prefs.overlayVisible 后，下次 START 时随 msg.overlayVisible 生效。
+  savedOverlayVisible = visible;
   savePrefs({ overlayVisible: visible });
   sendToHost({ type: 'OVERLAY_TOGGLE', visible }).catch(() => {});
   // 可见反馈：运行中切换由 OVERLAY_TOGGLE 链路即时生效，无需提示；
@@ -2211,7 +2258,13 @@ async function loadTranscript() {
 
 
 function renderTranscript() {
+  const q = searchInput.value.trim().toLowerCase();
+  // 坑：整表重建后无条件 scrollTop=scrollHeight 会把正在向上回看历史的用户每来一句
+  // 就拽回底部。与日志窗（renderLogs）对齐：只有原本就在底部时才跟随新内容。
+  const atBottom = transcriptBox.scrollHeight - transcriptBox.scrollTop - transcriptBox.clientHeight < 24;
+  const prevScrollTop = transcriptBox.scrollTop;
   if (transcriptEntries.length === 0) {
+    searchCount.textContent = '';
     // 空态：内联 SVG 图标 + 主句 + 双语提示语，垂直居中（样式见 .transcript-empty）
     transcriptBox.innerHTML = `<div class="transcript-empty" id="transcriptEmpty">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -2219,17 +2272,22 @@ function renderTranscript() {
       <small>${tSync(currentLang, 'transcriptHint')}</small></div>`;
     return;
   }
-  const q = searchInput.value.trim().toLowerCase();
   if (!q) {
     // 无搜索词：原样全量渲染（清空搜索框后 DOM 完全复原走这里）
+    searchCount.textContent = '';
     transcriptBox.innerHTML = transcriptEntries.map(t =>
       `<div class="transcript-entry">${renderEntryHtml(t)}</div>`
     ).join('');
-    transcriptBox.scrollTop = transcriptBox.scrollHeight;
+    // innerHTML 重建会把 scrollTop 归零：贴底时跟随新句，否则恢复用户刚才的阅读位置
+    // （只判断"是否贴底"而不恢复位置，会把正在回看历史的用户从底部直接弹到顶部）。
+    transcriptBox.scrollTop = atBottom ? transcriptBox.scrollHeight : prevScrollTop;
     return;
   }
   // 搜索态：纯内存过滤（数组 ≤1000 条），input 直接重渲，无防抖/无新常驻开销
   const hits = transcriptEntries.filter(t => t.text.toLowerCase().includes(q));
+  // 命中计数必须与列表同源：以前只在 input 事件里算，运行中新句到达后列表变了、
+  // 计数却停在旧值（"命中数"这条卖点在会话进行中不可信）。统一在这里算。
+  searchCount.textContent = tSync(currentLang, 'searchHits').replace('{n}', String(hits.length));
   if (hits.length === 0) {
     transcriptBox.innerHTML = `<div class="transcript-empty">${tSync(currentLang, 'searchNoMatch')}</div>`;
     return;
@@ -2278,14 +2336,10 @@ function highlightEntry(text: string, q: string): string {
   return out + escapeHtml(text.slice(last));
 }
 
-// —— 搜索框交互：仅 input 事件触发重渲；命中计数只在有搜索词时显示 ——
+// —— 搜索框交互：仅 input 事件触发重渲；命中计数由 renderTranscript 统一维护 ——
 searchInput.oninput = () => {
   btnSearchClear.style.display = searchInput.value ? 'flex' : 'none';
   renderTranscript();
-  const q = searchInput.value.trim().toLowerCase();
-  if (!q) { searchCount.textContent = ''; return; }
-  const n = transcriptEntries.filter(t => t.text.toLowerCase().includes(q)).length;
-  searchCount.textContent = tSync(currentLang, 'searchHits').replace('{n}', String(n));
 };
 
 btnSearchClear.onclick = () => {
@@ -2538,6 +2592,9 @@ function wireTranslateApi(): void {
       const src = (btn as HTMLElement).dataset.source === 'api' ? 'api' : 'builtin';
       applyTranslateSource(src);
       saveTranslateApiSettings();
+      // 切换来源要重查模型状态：API 分支的 refreshTranslateStatus 早退不会更新
+      // hasTranslateModel；不重查的话，已装内置模型的用户切回内置仍会看到"需要下载"。
+      void refreshTranslateStatus();
     });
   }
   for (const id of ['inpApiBase', 'inpApiModel', 'inpApiKey', 'inpApiReasoning', 'inpApiHeaders', 'inpApiBody']) {
@@ -2570,6 +2627,12 @@ function buildTranslateNotice() {
     }
     return;
   }
+  // 已导入过内置模型 → 不再催下载（下方状态行会显示"翻译模型已就绪"）。
+  // 模型数量由 refreshTranslateStatus 异步查 IndexedDB 后写入 hasTranslateModel。
+  if (hasTranslateModel) {
+    translateNotice.style.display = 'none';
+    return;
+  }
   translateNotice.appendChild(document.createTextNode(tSync(currentLang, 'translateNeedModel') + ' '));
   const link = document.createElement('a');
   link.href = TRANSLATE_RELEASES_URL;
@@ -2588,12 +2651,19 @@ async function refreshTranslateStatus() {
   }
   try {
     const keys = await listModelKeys();
-    translateStatus.textContent = keys.length > 0
-      ? tSync(currentLang, 'modelLoaded').replace('{n}', String(keys.length))
+    // 只数翻译模型文件：同一个 IndexedDB 里还存着 ASR 的 __asr_wasm_data，
+    // 按 keys.length 判断会把"只装了识别模型"误报成"翻译模型已就绪"。
+    const translateKeys = keys.filter(k => k.includes('opus-mt'));
+    hasTranslateModel = translateKeys.length > 0;
+    translateStatus.textContent = hasTranslateModel
+      ? tSync(currentLang, 'modelLoaded').replace('{n}', String(translateKeys.length))
       : tSync(currentLang, 'modelMissing');
   } catch {
+    hasTranslateModel = false;
     translateStatus.textContent = tSync(currentLang, 'modelMissing');
   }
+  // 状态行与上方提示必须同一事实源：装好模型后把"需要下载"撤掉。
+  if (chkTranslate.checked) buildTranslateNotice();
 }
 
 function updateTranslateUi() {
@@ -2674,7 +2744,9 @@ modelFolderPicker.onchange = async () => {
     // 先在内存里收齐全部文件再一次性原子落库（删旧 opus-mt 键 + 写新键同事务）。
     // 坑：旧实现先删后逐文件写，中途失败（配额触顶/页面关闭）留下半套模型——
     // worker 按"缺文件"报错，用户重传前翻译彻底不可用。
-    const entries: { key: string; data: ArrayBuffer }[] = [];
+    // 直接存 File/Blob（IndexedDB 原生支持）：216MB 翻译模型若逐文件 arrayBuffer()
+    // 会整包复制进内存，手机/平板导入时极易 OOM。与 ASR 模型导入的既有做法一致。
+    const entries: { key: string; data: Blob }[] = [];
     for (const f of Array.from(files)) {
       // webkitRelativePath 形如 `<选中文件夹>/opus-mt-en-zh/config.json`，
       // 存库时去掉选中文件夹前缀、以模型目录（opus-mt-en-zh/opus-mt-zh-en）为根，
@@ -2685,7 +2757,7 @@ modelFolderPicker.onchange = async () => {
       // 进内存会在导入前就 OOM，且无关文件也会被写进模型库。只收模型目录下的文件。
       if (modelIdx < 0) continue;
       const key = parts.slice(modelIdx).join('/');
-      entries.push({ key, data: await f.arrayBuffer() });
+      entries.push({ key, data: f });
     }
     if (entries.length === 0) {
       log(tSync(currentLang, 'errorPrefix').replace('{m}', tSync(currentLang, 'modelFolderEmpty')));
@@ -2697,7 +2769,9 @@ modelFolderPicker.onchange = async () => {
     // worker 的后缀兜底（translation-worker.ts 的 resolveFile）可能仍读到旧文件。
     // 新写入的键本来就以 opus-mt- 开头，宽松匹配不会误删其它模型数据。
     await saveModelFilesAtomic(entries, k => k.includes('opus-mt'));
+    hasTranslateModel = true;
     translateStatus.textContent = tSync(currentLang, 'modelLoaded').replace('{n}', String(entries.length));
+    if (chkTranslate.checked) buildTranslateNotice();
     // 坑：worker 与引擎都把"缺模型"记忆化了（worker 缓存 + translateWarned 告警门），
     // 不通知的话，会话中途导入的模型要到下次启动才生效——用户会以为导入失败。
     // 通知宿主解除记忆：运行中的会话下一句就开始出译文，无需重启。
@@ -2711,9 +2785,22 @@ modelFolderPicker.onchange = async () => {
 
 onMessageFromHost((msg) => {
   switch (msg.type) {
-    case 'TEXT_CHANGED':
-      textPreview.innerHTML = `<div class="current-text">${escapeHtml(msg.text) || '...'}</div>`;
+    case 'TEXT_CHANGED': {
+      // 坑：这里以前用 innerHTML 整体重建预览区，会把 SENTENCE_DONE 追加的 `.sentence`
+      // 最近句列表全部抹掉（10 条上限永远触发不了，预览区实际只剩当前一句）。
+      // 只更新固定的当前句节点（ui-body.html 的 #readyText），句子列表交给下面的
+      // SENTENCE_DONE 分支维护。
+      let cur = document.getElementById('readyText');
+      if (!cur) {
+        cur = document.createElement('div');
+        cur.className = 'current-text';
+        cur.id = 'readyText';
+        textPreview.appendChild(cur);
+      }
+      lastPreviewText = msg.text || '';
+      cur.textContent = msg.text || '...';
       break;
+    }
     case 'STATUS_TEXT':
       // 状态文案（正在加载模型 / 正在等待音频 / 请选择共享屏幕）落到状态栏，
       // 不再走 TEXT_CHANGED 混进"当前字幕"预览区——旧实现会把这类状态显示成一句字幕。
@@ -2729,8 +2816,18 @@ onMessageFromHost((msg) => {
       const el = document.createElement('div');
       el.className = 'sentence';
       el.textContent = msg.text;
-      textPreview.prepend(el);
-      if (textPreview.children.length > 10) textPreview.lastElementChild?.remove();
+      // 当前句 #readyText 必须留在最上面、始终可见：预览容器只有 ~80px 可视高度，
+      // 若把历史句 prepend 到它前面，连续说 4-5 句就把正在说的这句挤出折叠区
+      //（且容器没有滚动跟随）。历史句插到当前句之后，最新一句紧挨当前句。
+      const ready = document.getElementById('readyText');
+      if (ready && ready.parentElement === textPreview) {
+        textPreview.insertBefore(el, ready.nextSibling);
+      } else {
+        textPreview.appendChild(el);
+      }
+      // 只数句子节点，最多保留 10 条（最老的在最下面，超出时删它）。
+      const sentences = textPreview.querySelectorAll('.sentence');
+      if (sentences.length > 10) sentences[sentences.length - 1].remove();
       // 坑：bg 转发的 SENTENCE_DONE 可能不带 ts（旧版本/异常路径），归零走 legacy
       // 渲染（无时标）；storage 里的权威条目由 bg appendTranscript 统一写 ts
       // seq：句序号（offscreen 原样送达），TRANSLATION_FINAL 据此精确配对译文；

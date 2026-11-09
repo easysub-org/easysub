@@ -66,6 +66,9 @@ export interface SessionLifecycleHooks {
   onSessionRunning?(): void;
   // 会话收敛后（引擎已停、浮窗已关）：面板把窗口几何恢复原样
   onSessionStopped?(): void;
+  // 字幕浮窗只是刷新（F5）而不是关闭：旧文档的 pagehide 会把面板几何还原，
+  // 但会话还在跑，必须重新让位，否则面板又压住字幕浮窗。
+  onSubtitleReloaded?(): void;
   // 面板的「显示字幕」开关。Web 版里它的语义就是"字幕浮窗开/关"
   // （扩展里 OVERLAY_TOGGLE 只作用于页内叠层，悬浮窗由音源决定开合——Web 没有页内叠层，
   //  若照搬"销毁叠层"的语义，用户取消勾选后只会留下一个空白浮窗）。
@@ -523,8 +526,15 @@ export function installWebHost() {
         // 否则选 API 也永远按内置模型测（用户实测报 no-model）。
         return (async () => {
           const eng = getEngine();
-          const r = await storage.get('tmspeech_prefs');
-          eng.setTranslateApiSettings(apiSettingsFromPrefs((r['tmspeech_prefs'] as any) || {}));
+          // 优先用面板发来的**表单当前值**（与扩展侧 offscreen.ts 的 `if (msg.api)` 对齐）：
+          // savePrefs 是异步串行链，改完地址立刻点测试时 storage 里可能还是旧配置，
+          // 会测出 no-model/连不上，还会把会话的实时翻译配置覆盖回旧值。
+          if (msg.api) {
+            eng.setTranslateApiSettings(msg.api);
+          } else {
+            const r = await storage.get('tmspeech_prefs');
+            eng.setTranslateApiSettings(apiSettingsFromPrefs((r['tmspeech_prefs'] as any) || {}));
+          }
           return eng.testTranslate(String(msg.text ?? ''), msg.direction || 'auto');
         })();
 
@@ -634,6 +644,9 @@ export function handleFromSubtitle(msg: any) {
         // 刷新：新文档会重新握手，这里先把状态补齐
         void primeSubtitlePrefs();
         sendToPeer({ type: 'STATUS_CHANGED', status });
+        // 旧文档的 pagehide 已经把面板几何还原（panel 侧 parked 仍为 true），
+        // 但本场会话还在跑——必须让面板重新让位，否则大窗会重新压住字幕浮窗。
+        lifeHooks.onSubtitleReloaded?.();
         return;
       }
       stopSession();

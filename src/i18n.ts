@@ -292,6 +292,7 @@ const strings: Record<string, Record<string, string>> = {
     helperOfflineLog: '桌面助手没在运行（未探测到）：本次没有开始 —— 请先启动助手，再点「开始」',
     helperOfflineOk: '知道了',
     sourceHintMic: '识别麦克风采集到的声音。首次开始识别时会在悬浮字幕窗上弹出 Chrome 授权框（可在其中选择设备，浏览器会记住），字幕显示在悬浮窗。',
+    micOverlayForced: '麦克风音源的悬浮字幕窗同时负责采集，不能隐藏字幕；要关闭请停止识别。',
     micDenied: '未获得麦克风权限或设备不可用，识别未开始',
     // NotFoundError（系统无可用麦克风 / Windows 隐私设置禁用）时 Chrome 不弹授权框直接拒，
     // 必须给出可操作的排查指引，否则用户看到的只是"没弹框就闪退"
@@ -606,6 +607,7 @@ const strings: Record<string, Record<string, string>> = {
     helperOfflineLog: 'Desktop helper is not running (not detected): start cancelled — open the helper first, then press Start',
     helperOfflineOk: 'Got it',
     sourceHintMic: 'Transcribes what the microphone hears. On the first start, Chrome\'s permission prompt appears on the floating subtitle window (pick your device there — the browser remembers it); subtitles show in the floating window.',
+    micOverlayForced: 'For the microphone source the floating subtitle window is also the capture host, so subtitles cannot be hidden; stop recognition to close it.',
     micDenied: 'Microphone permission denied or device unavailable — recognition not started',
     micNotFound: 'No microphone device detected — recognition not started. Make sure a mic is connected and usable; if it still fails, check that the OS privacy settings allow apps to access the microphone (Windows: Settings → Privacy & security → Microphone).',
     micNotReadable: 'The microphone is occupied by another app or cannot be read — recognition not started. Close apps using the microphone and retry.',

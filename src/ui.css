@@ -322,6 +322,9 @@ body.anim .container.loaded > :nth-child(8) { transition-delay: 280ms; }
 .row input[type="checkbox"]:checked::after { transform: translateX(20px); }
 .row input[type="checkbox"]:active::after { width: 21px; }
 .row input[type="checkbox"]:checked:active::after { transform: translateX(17px); }
+/* 禁用态（如 mic 音源下"显示字幕"被锁定）：必须让用户看出不可操作，而不是点了没反应 */
+.row input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; }
+.row input[type="checkbox"]:disabled::after { box-shadow: none; }
 /* 紧凑版开关（波形就近行专用）：36×20 轨道+14 滑块，行程同步缩放 */
 .row input[type="checkbox"].toggle-sm { width: 36px; height: 20px; }
 .row input[type="checkbox"].toggle-sm::after { width: 14px; height: 14px; }

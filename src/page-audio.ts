@@ -42,6 +42,12 @@ interface PageAudioState {
   silenceReported: boolean;
   suspendedReported: boolean;
   listenersBound: boolean;
+  /** 最近一次收到 PAGE_AUDIO_START 的会话代次：用来忽略迟到的旧 STOP
+   *  （快速停止→开始时，旧清理消息不能把新会话停掉）。 */
+  epoch: number;
+  /** 初始化中的 promise（见 ensureContext）：放在共享 state 上，重复注入的脚本副本
+   *  才会等同一个初始化，而不是各自再建一个 AudioContext。 */
+  ctxInit: Promise<AudioContext | null> | null;
 }
 
 function createState(): PageAudioState {
@@ -59,6 +65,8 @@ function createState(): PageAudioState {
     silenceReported: false,
     suspendedReported: false,
     listenersBound: false,
+    epoch: 0,
+    ctxInit: null,
   };
 }
 
@@ -85,33 +93,66 @@ function frameIsRelevant(): boolean {
   }
 }
 
+// 初始化中的 promise 单例（存在共享 state 上，重复注入的脚本副本也共用）。**不能让并发
+// attach 拿到"已赋值但 worklet 未就绪"的半成品 ctx**：scan() 是同步并发 attach 所有元素，
+// 第二个调用会在 state.ctx 快路径拿到 ctx、又在 workletReady=false 处早退，于是除了 DOM
+// 第一个元素外全部静默漏采（只有等到下一次 play/loadedmetadata 才恢复）。
 async function ensureContext(): Promise<AudioContext | null> {
-  if (state.ctx) {
+  if (state.ctx && state.workletReady) {
     // 无用户手势创建/被浏览器挂起时可能是 suspended：在 media 事件里尽力恢复一次
     if (state.ctx.state === 'suspended') void state.ctx.resume().catch(() => {});
     return state.ctx;
   }
-  try {
-    const ctx = new AudioContext();
-    state.ctx = ctx;
-    // worklet 走 web_accessible_resources（见 manifest），必须用扩展 URL 加载
-    await ctx.audioWorklet.addModule(chrome.runtime.getURL('page-audio-worklet.js'));
-    state.workletReady = true;
-    // 混音总线 + 唯一 worklet：位置与生命周期与 ctx 绑定（**只建一次**，stop 时不销毁）
-    const mix = ctx.createGain();
-    const tap = new AudioWorkletNode(ctx, 'page-audio-tap', { processorOptions: { frameSamples: 2048 } });
-    mix.connect(tap);
-    tap.connect(ctx.destination);   // 旁路：用户照常听见声音
-    tap.port.onmessage = onFrame;
-    state.mix = mix;
-    state.tap = tap;
-    diag(`worklet=ok ctx=${ctx.state} sr=${ctx.sampleRate}`);
-    return ctx;
-  } catch (e: any) {
+  // 上一次初始化失败留下的半成品（catch 正常会清掉；这里防御历史状态/异常路径）：
+  // 复用坏 ctx 会让 workletReady 永远为 false，本页剩余时间都采不到音。
+  if (state.ctx && !state.ctxInit) {
+    try { void state.ctx.close().catch(() => {}); } catch { /* 已关闭 */ }
+    state.ctx = null;
+    state.mix = null;
+    state.tap = null;
     state.workletReady = false;
-    diag(`worklet 启动失败: ${e?.message || e}`);
-    return null;
   }
+  if (state.ctxInit) return state.ctxInit;
+  const init = (async () => {
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new AudioContext();
+      state.ctx = ctx;
+      // worklet 走 web_accessible_resources（见 manifest），必须用扩展 URL 加载
+      await ctx.audioWorklet.addModule(chrome.runtime.getURL('page-audio-worklet.js'));
+      // 自动播放策略：内容脚本创建的 AudioContext 可能以 suspended 启动，渲染图不推进
+      // = worklet 永远不回包。尤其"页面已经在播放、用户才点开始"时不会再有 play 事件
+      // 来救——这里必须主动 resume（无手势时可能失败，由 media/pointerdown 再兜底）。
+      void ctx.resume().catch(() => {});
+      // 混音总线 + 唯一 worklet：位置与生命周期与 ctx 绑定（**只建一次**，stop 时不销毁）
+      const mix = ctx.createGain();
+      const tap = new AudioWorkletNode(ctx, 'page-audio-tap', { processorOptions: { frameSamples: 2048 } });
+      mix.connect(tap);
+      tap.connect(ctx.destination);   // 旁路：用户照常听见声音
+      tap.port.onmessage = onFrame;
+      state.mix = mix;
+      state.tap = tap;
+      state.workletReady = true;
+      diag(`worklet=ok ctx=${ctx.state} sr=${ctx.sampleRate}`);
+      return ctx;
+    } catch (e: any) {
+      // 失败必须清掉半成品 ctx，否则下一次 ensureContext 会复用它并永久跳过 worklet
+      // 初始化——用户表现为"本页从此再也采不到音，只能刷新页面"。
+      try { if (ctx) void ctx.close().catch(() => {}); } catch { /* 已关闭 */ }
+      if (state.ctx === ctx) state.ctx = null;
+      state.mix = null;
+      state.tap = null;
+      state.workletReady = false;
+      diag(`worklet 启动失败: ${e?.message || e}`);
+      return null;
+    }
+  })();
+  state.ctxInit = init;
+  // 清理必须放在赋值**之后**：若初始化在第一个 await 前就同步失败，IIFE 的 finally
+  // 会先于下面的赋值执行（那时清的是旧的 null），随后又把"已完成的 null promise"
+  // 装回 state.ctxInit —— 之后每次 ensureContext 都命中它直接返回 null，永不重试。
+  void init.finally(() => { if (state.ctxInit === init) state.ctxInit = null; });
+  return init;
 }
 
 function onFrame(e: MessageEvent): void {
@@ -208,8 +249,16 @@ function unbindListeners(): void {
   }
 }
 
-function start(): void {
-  if (state.running) { scan(); return; }
+function start(epoch?: number): void {
+  // 记录本次启动的会话代次（旧 background 不带 epoch 时保持原值）。
+  if (typeof epoch === 'number' && Number.isFinite(epoch)) state.epoch = epoch;
+  // 已在运行且有端口：只补一次元素扫描（重复 START 幂等）。
+  // 坑：若 running=true 但端口没建立（connect 抛异常的失败态），不能直接 return——
+  // 那样之后每次开始都只 scan、永远不再连端口，页面音源静默失效到刷新。
+  if (state.running) {
+    if (state.port) { scan(); return; }
+    state.running = false;
+  }
   if (!frameIsRelevant()) return;   // 跨域子帧不参与（广告 iframe 之类）
   state.running = true;
   state.chunks = 0;
@@ -217,11 +266,21 @@ function start(): void {
   state.silenceReported = false;
   state.suspendedReported = false;
   try {
-    state.port = chrome.runtime.connect({ name: 'page-audio' });
-    state.port.onDisconnect.addListener(() => { state.port = null; stop(); });
+    const port = chrome.runtime.connect({ name: 'page-audio' });
+    state.port = port;
+    port.onDisconnect.addListener(() => {
+      // 坑：断开回调是异步的。若用户很快又点了开始（stop→start），旧端口的回调可能在
+      // 新端口已建立之后才到；无条件 `state.port = null; stop()` 会把新会话一起停掉。
+      // 只处理"当前端口"的断开，旧端口的迟到通知一律忽略。
+      if (state.port !== port) return;
+      state.port = null;
+      stop();
+    });
   } catch {
     state.port = null;
   }
+  // 页面已经在播放、用户才点开始：不会再触发 play 事件来 resume，这里先试一次。
+  if (state.ctx?.state === 'suspended') void state.ctx.resume().catch(() => {});
   diag(`开始：media=${document.querySelectorAll('video, audio').length}`);
   // 上一次 stop() 让 worklet 停止上报了，这里恢复（AudioContext 与元素图是复用的）
   try { state.tap?.port.postMessage({ type: 'start' }); } catch { /* ignore */ }
@@ -241,13 +300,33 @@ function stop(): void {
   state.port = null;
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+// 同一文档里 background 每次「开始」都会 executeScript 注入一份本脚本（页面没刷新时
+// 是同一个隔离世界）：裸注册会让 onMessage 监听器随启动次数线性累积，每条 START/STOP
+// 被处理 N 次、scan() 也跑 N 次。先摘掉上一份监听器，保证每个文档只有一份。
+const MSG_HANDLER_KEY = '__easysubPageAudioMsgHandler';
+const msgHandler = (msg: any, _sender: any, sendResponse: any) => {
   if (msg?.type === 'PAGE_AUDIO_START') {
-    start();
+    const epoch = Number(msg.epoch);
+    // 迟到的旧 START（停止/重启竞态里 150ms 后的重试）不能复活已停/新代次的会话。
+    if (Number.isFinite(epoch) && epoch < state.epoch) {
+      sendResponse({ ok: true, ignored: true });
+      return;
+    }
+    start(epoch);
     sendResponse({ ok: true });
     return;
   }
   if (msg?.type === 'PAGE_AUDIO_STOP') {
+    // 迟到的旧 STOP 不能停掉已经用更新代次启动的新会话（快速停止→开始时消息顺序
+    // 不保证：cleanupAll 与下一次 START 来自两条独立异步链）。
+    const epoch = Number(msg.epoch);
+    if (Number.isFinite(epoch) && epoch < state.epoch) {
+      sendResponse({ ok: true, ignored: true });
+      return;
+    }
+    // 记住这条 STOP 的代次：之后若还有更旧的 START 重试到达，必须被忽略
+    //（否则"停止→旧 START 重试"会复活一场已停的会话）。
+    if (Number.isFinite(epoch)) state.epoch = Math.max(state.epoch, epoch);
     stop();
     sendResponse({ ok: true });
     return;
@@ -257,7 +336,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       `worklet=${state.workletReady ? 'ok' : 'no'} chunks=${state.chunks}`);
     sendResponse({ ok: true });
   }
-});
+};
+const prevMsgHandler = (window as any)[MSG_HANDLER_KEY];
+if (typeof prevMsgHandler === 'function') {
+  try { chrome.runtime.onMessage.removeListener(prevMsgHandler); } catch { /* 旧上下文已失效 */ }
+}
+(window as any)[MSG_HANDLER_KEY] = msgHandler;
+chrome.runtime.onMessage.addListener(msgHandler);
 
 // 防重复注入：模块顶层不自动启动 —— 由 background 在会话开始时发 PAGE_AUDIO_START。
 // 但若这条注入发生在"已经开始采集之后"（多帧/慢加载），主动对齐一次：

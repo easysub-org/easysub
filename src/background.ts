@@ -60,9 +60,12 @@ let reconnectTimer: any = null;
 // 期间用户点 STOP 触发 cleanupAll 后，START 残余代码仍会继续执行：重置 Running、新建
 // offscreen 文档、投递 INIT——用户已明确停止，采集却继续（幽灵会话）。
 // 解法：会话代次计数器，每次 START 与任何清理路径都自增；START 异步体在每个恢复点核对
-// 代次，不匹配立即中止（不再置状态/不发消息/不创建文档）。SW 重启后计数归零无妨：
-// 代次只在同一次 SW 生命周期内的 START 与清理之间做比对。
-let sessionEpoch = 0;
+// 代次，不匹配立即中止（不再置状态/不发消息/不创建文档）。
+// 坑：初值**不能是 0**。这个代次还会随 PAGE_AUDIO_START/STOP 发给内容脚本，而内容脚本的
+// state 活在页面里、跨 SW 重启不丢；SW 重启后计数归零会让新 START 的 epoch 永远小于页面
+// 残留值，被当成过期启动静默丢弃（page 音源从此无声、且每次 SW 回收后更糟）。
+// 用 Date.now() 保证跨 SW 生命周期单调（重启间隔以秒计，毫秒时钟必然更大）。
+let sessionEpoch = Date.now();
 /**
  * **我们自己**正在关闭的 offscreen 端口（盲审 S3：用时间戳是错的，两个方向都错 ——
  * ① START 的 !reuseDoc 分支没盖戳，原 bug 仍在；② 2 秒窗口会把"停止后马上重试"的真断开
@@ -523,24 +526,19 @@ chrome.runtime.onConnect.addListener((port) => {
             }
             captureTabId = reviveTabId;
             const id = captureTabId!;
-            // 同导航：复活字幕层也要尊重 overlayVisible（独立审查 m3）
-            chrome.storage.local.get('tmspeech_prefs').then(r => {
-              const prefs = (r['tmspeech_prefs'] as any) || {};
-              sendToTab(id, { type: 'OVERLAY_TOGGLE', visible: prefs.overlayVisible !== false });
-            });
-            // 坑：同 START——复活路径也必须把权威锁态推给（可能新建的）字幕层，
-            // 否则重连自愈后新层按未锁定样式绘制且无人纠正。
-            chrome.storage.local.get(LOCK_KEY).then(r => {
-              sendToTab(id, { type: 'LOCK_TOGGLE', locked: r[LOCK_KEY] === true });
-            }).catch(() => {});
+            // 页面音源：采集端在内容脚本里，SW 死亡会让 page-audio 端口断开、内容脚本
+            // 停工并解绑媒体监听。此刻只把 bg 状态复活成 Running 会留下"面板识别中、
+            // 页面永远没声音"的幽灵会话，必须尽快重新注入并补发启动令（失败只记日志）。
+            if (reviveSource === 'page') void restartPageAudio(id);
+            // 冷启动自愈：SW 死亡期间页面可能已导航，content.js 随旧文档销毁；此时只发
+            // 消息会静默失败，字幕层永久缺失。ensureOverlay 会探测→按需重注入→显示，
+            // 并补齐权威锁态/字号/回看选项（与 START / onUpdated 同一条路径）。
+            await ensureOverlay(id, '后台自愈').catch(() => {});
+            // 等它期间用户可能已停止/开了新会话：不要拿过期 id 继续补状态。
+            if (pipelineStatus !== 'Running' || captureTabId !== id) return;
             // 状态文案走 STATUS_TEXT 独立通道（见 offscreen.ts sendStatus 注释）：
             // 借 TEXT_CHANGED 会把"正在等待音频"当成一句字幕写进字幕行。
             sendToTab(id, { type: 'STATUS_TEXT', key: 'waiting' });
-            chrome.storage.local.get('tmspeech_prefs').then(r => {
-              const prefs = (r['tmspeech_prefs'] as any) || {};
-              if (prefs.fontSize) sendToTab(id, { type: 'SET_FONT_SIZE', fontSize: prefs.fontSize });
-              sendToTab(id, { type: 'SET_PREV_OPTS', showPrev: prefs.showPrev !== false, prevOpacity: prefs.prevOpacity ?? 35 });
-            });
             // 坑：startedAt 必须带上（可能为 0）——popup 据此校准计时基准；
             // 且这行要放在回填之后，否则转发的还是 0
             sendToPopup({ type: 'STATUS_CHANGED', status: 'Running', startedAt: sessionStartedAt });
@@ -714,6 +712,10 @@ function hideOverlay(tabId: number | null) {
  *    现在发令失败只重试一次、再失败只记日志：会话本身是好的，用户重新点开始即可恢复。
  */
 async function startPageAudioCapture(tabId: number): Promise<boolean> {
+  // 入口处快照代次：注入/重试跨 await，期间用户可能已停止（sessionEpoch 前进）。
+  // 若重试时现读全局，会把 START 盖上**新**代次，反而复活已停的会话；旧代次 START
+  // 会被内容脚本按"过期启动"忽略。
+  const epoch = sessionEpoch;
   try {
     try {
       await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['page-audio.js'] });
@@ -725,14 +727,23 @@ async function startPageAudioCapture(tabId: number): Promise<boolean> {
     logLine('error', 'app', `[页面采音] 注入 page-audio.js 失败：${e?.message || e}`);
     return false;
   }
-  const send = () => chrome.tabs.sendMessage(tabId, { type: 'PAGE_AUDIO_START' });
+  // 带上会话代次：内容脚本据此忽略迟到的旧 STOP（快速停止→开始竞态）。
+  const send = async (): Promise<boolean> => {
+    const r: any = await chrome.tabs.sendMessage(tabId, { type: 'PAGE_AUDIO_START', epoch });
+    // 内容脚本明确回 ignored = 它认为这是过期启动，本页不会采集；不能当成功。
+    if (r && r.ignored === true) {
+      logLine('warn', 'app', '[页面采音] 启动令被判为过期代次（本页不会采集，请重试）');
+      return false;
+    }
+    return true;
+  };
   try {
-    await send();
+    if (!(await send())) return false;
     return true;
   } catch { /* 内容脚本刚注入、监听器未就绪：等一拍重试 */ }
   await new Promise((r) => setTimeout(r, 150));
   try {
-    await send();
+    if (!(await send())) return false;
     return true;
   } catch (e: any) {
     logLine('warn', 'app', `[页面采音] 启动令发送失败（内容脚本未就绪）：${e?.message || e}`);
@@ -771,7 +782,11 @@ function cleanupAll() {
   // 内容脚本还在跑音频图（用户会以为还在采）；这里显式收尾。
   if (wasPage) {
     if (tabId != null) {
-      try { chrome.tabs.sendMessage(tabId, { type: 'PAGE_AUDIO_STOP' }).catch(() => {}); } catch { /* ignore */ }
+      try {
+        // epoch 用清理后（已自增）的值：晚于本场 START，能停掉它；
+        // 若又开了新会话，其 START 会带更大的 epoch，这条旧 STOP 会被内容脚本忽略。
+        chrome.tabs.sendMessage(tabId, { type: 'PAGE_AUDIO_STOP', epoch: sessionEpoch }).catch(() => {});
+      } catch { /* ignore */ }
     }
     for (const p of pageAudioPorts) { try { p.disconnect(); } catch { /* ignore */ } }
     pageAudioPorts.clear();
@@ -793,8 +808,19 @@ function cleanupAll() {
   // offscreenPort 不在这里手动置空：closeDocument 触发的 port.onDisconnect 会负责清它，
   // 手动提前置空反而可能与"STOP 消息还在路上"的窗口竞争。
   captureTabId = null;
-  // 重试一次，防止 content script 未就绪
-  if (tabId) setTimeout(() => hideOverlay(tabId), 300);
+  // 重试一次，防止 content script 未就绪。
+  // 坑：快速「停止 → 开始」（<300ms）时，这条延时隐藏会在新会话 ensureOverlay 发出
+  // 显示令之后才执行，把**同一标签页的新字幕层**重新藏起来（识别在跑却始终没有字幕）。
+  // 所以触发时必须确认该标签页当前没有在跑新会话。
+  if (tabId) {
+    setTimeout(() => {
+      // 仅当这个标签页现在**没有**在跑新会话时才补发隐藏：
+      // · 新会话仍在同一标签页 → 跳过（否则会把新字幕层藏掉）；
+      // · 没有会话 / 新会话换到了别的标签页 → 照常隐藏旧页残留层。
+      const sameTabSession = pipelineStatus === 'Running' && captureTabId === tabId;
+      if (!sameTabSession) hideOverlay(tabId);
+    }, 300);
+  }
   // 坑：closeDocument 销毁 offscreen 文档的同时会截断它经 port 回传状态的通道，
   // 终态必须由 bg 在这里显式补发，否则已经打开的 popup 会永远停在 Running 界面。
   // （手动停止时 popup 本地已自行置为 Stopped，重复收到同一终态是幂等的。）
@@ -1326,7 +1352,11 @@ async function handleFloatingClosed(closedWinId: number) {
   floatingWinId = null;
   floatingPort = null;
   persistFloatingWin();
-  if (source !== 'tab' && status === 'Running') {
+  // 坑：'page'（页面媒体直采）和 'tab' 一样把字幕显示在页内叠层，浮窗不是它的显示端。
+  // START 时若上一场错误留下了浮窗（keepFloatingForNotice），page 分支会 closeFloating()；
+  // 若不排除 'page'，这次**程序性关窗**会被当成"用户关掉唯一显示端"→ 立刻 cleanupAll，
+  // 把刚启动的 page 会话当场拆掉（面板跳回已停止、无字幕、日志无原因）。
+  if (source !== 'tab' && source !== 'page' && status === 'Running') {
     console.log('[TM BG] 悬浮字幕窗已关闭，自动停止识别');
     cleanupAll();
   }

@@ -42,6 +42,9 @@ export class SubtitleShell {
   private overlay: Overlay;
 
   private lang = 'zh_CN';
+  /** 是否已收到运行中的 SET_LANG。loadPrefs 的异步语言读取发起更早，
+   *  resolve 时不能覆盖用户刚切的新语言。 */
+  private langFromMessage = false;
   private fontSize = 34;
   private running = false;
   private pipWin: Window | null = null;
@@ -81,7 +84,15 @@ export class SubtitleShell {
       this.running = msg.status === 'Running';
       if (this.btnStop) this.btnStop.disabled = !this.running;
     }
-    this.overlay.handle(msg);
+    if (msg?.type === 'SET_LANG') {
+      const lang = String(msg.lang || '');
+      if (lang) {
+        this.lang = lang;
+        this.langFromMessage = true;
+        this.applyLang();   // 工具条 title/aria-label/document.title
+      }
+    }
+    this.overlay.handle(msg); // SET_LANG 继续下发给叠层刷新状态文案/回看/延迟提示
   }
 
   // 初始化：**同步部分（界面 + 按钮绑定）必须先跑完，再去读偏好**。
@@ -102,7 +113,8 @@ export class SubtitleShell {
   // 异步读偏好：失败只影响字号/语言，不影响按钮可用性
   private async loadPrefs() {
     try {
-      this.lang = await getLang();
+      const storedLang = await getLang();
+      if (!this.langFromMessage) this.lang = storedLang;
       const pr = await storage.get('tmspeech_prefs');
       const prefs = (pr['tmspeech_prefs'] as any) || {};
       if (typeof prefs.fontSize === 'number') {
