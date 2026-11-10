@@ -190,8 +190,9 @@ function markParked(before: ParkRect) {
 function reparkAfterSubtitleReconnect() {
   if (!parked || !isSessionActive() || !subtitleWantOpen) return;
   const target = parkedRect();
-  const stillParked = !!target
-    && Math.abs(window.outerWidth - target.w) <= PARK_TOLERANCE
+  // 读不到屏幕几何时不要清 parked：否则 restoreGeom 再也无人消费，面板可能卡在小窗。
+  if (!target) return;
+  const stillParked = Math.abs(window.outerWidth - target.w) <= PARK_TOLERANCE
     && Math.abs(window.outerHeight - target.h) <= PARK_TOLERANCE
     && Math.abs(window.screenX - target.x) <= PARK_TOLERANCE * 2
     && Math.abs(window.screenY - target.y) <= PARK_TOLERANCE * 2;

@@ -310,9 +310,12 @@ export class Overlay {
    *  以前语言只在 create()/init() 时读一次，会话中途切换会让状态文案、回看空态、
    *  延迟提示、按钮 title 停在旧语言，直到关掉浮窗重开。 */
   setLanguage(lang: string) {
-    if (!lang || lang === this._lang) return;
-    this._lang = lang;
+    if (!lang) return;
+    // 即使语言值与当前默认值相同也要置标记：create() 的异步语言读取可能还在途，
+    // 它读到的是切换前写入的旧值，resolve 后不能把刚收到的新语言覆盖掉。
     this._langFromMessage = true;
+    if (lang === this._lang) return;
+    this._lang = lang;
     if (this.reviewBtn) this.reviewBtn.setAttribute('aria-label', tSync(lang, 'transcript'));
     if (this.noticeEl) this.noticeEl.title = tSync(lang, 'noticeDismiss');
     // 只在当前显示的是"状态文案"时重译（真实字幕/译文不能被覆盖）
