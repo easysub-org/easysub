@@ -1670,13 +1670,23 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+const LOCK_SVG_UNLOCKED = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8.5 11V7a3.5 3.5 0 0 1 6.5-2"/></svg>';
+const LOCK_SVG_LOCKED = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 1 1 8 0v4"/></svg>';
+
+// 坑：**不能用 innerHTML 重建子节点**。btnLock 里那个 `<span id="lockLabel">` 被模块顶层的
+// `const lockLabel = $('lockLabel')` 持有引用；innerHTML 每次赋值都会把旧的 span 从 DOM 摘掉
+// 并造一个新的，于是 lockLabel 变成一个**游离节点**——之后所有 `lockLabel.textContent = ...`
+// 都写在看不见的节点上，按钮里的文字永远停在首次渲染的那一版（跟语言切换也会一起失效）。
+// 正确做法：SVG 用 innerHTML 换（它没有外部引用），文字只改那个 span 的 textContent。
 function updateLockUI() {
   const tr = (key: string) => tSync(currentLang, key);
   const isLocked = locked;
+  // 只换图标：先把按钮内容清空，再放进新图标 + **同一个** lockLabel 节点。
+  // 这样 lockLabel 的引用始终有效，文字更新与语言切换都落在真实节点上。
+  btnLock.replaceChildren();
+  btnLock.insertAdjacentHTML('beforeend', isLocked ? LOCK_SVG_UNLOCKED : LOCK_SVG_LOCKED);
+  btnLock.appendChild(lockLabel);
   lockLabel.textContent = isLocked ? tr('unlock') : tr('lock');
-  btnLock.innerHTML = isLocked
-    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8.5 11V7a3.5 3.5 0 0 1 6.5-2"/></svg><span id="lockLabel">' + tr('unlock') + '</span>'
-    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 1 1 8 0v4"/></svg><span id="lockLabel">' + tr('lock') + '</span>';
 }
 
 

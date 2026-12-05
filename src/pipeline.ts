@@ -103,12 +103,16 @@ export class Pipeline {
       // 若把它放在 r.reset() 之前且不做兜底，一次抛错就会跳过 reset —— 识别流永不重置，
       // 端点反复触发、重复出句、或后续彻底不出句（会话看似 Running 却再也不产字幕）。
       // finally 保证解码器状态无论如何都归零。
+      // 快照流句柄：onSentenceDone 的下游（宿主 sink）理论上可能同步回调 stop()，
+      // 那时 this.stream 已是 null —— 不能把 null 递给 wasm。
+      const stream = this.stream;
       try {
         this.events.onSentenceDone(clean);
       } catch (e) {
         log('onSentenceDone 异常: ' + e);
       } finally {
-        r.reset(this.stream);
+        // 仅当流仍是同一份时 reset（被 stop()/换流接管后，旧句柄已 free）
+        if (stream && this.stream === stream) r.reset(stream);
         this.lastText = '';
       }
     }

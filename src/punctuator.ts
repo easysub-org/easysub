@@ -99,8 +99,6 @@ function isQuestion(s: string): boolean {
   const t = s.trim()
   if (!t) return false
 
-  const firstWord = t.split(/\s+/)[0] || t[0]
-
   if (hasCJK(t)) {
     if (CN_QUEST_START.test(t)) return true
     if (CN_QUEST_END.test(t)) return true
@@ -163,7 +161,11 @@ export function addPunctuation(text: string): string {
   if (!t) return t
 
   const last = t[t.length - 1]
-  if (/[。！？，、；：\.,!?;:」』\)】]/.test(last)) return t
+  // 尾部已有标点/收尾括号 → 认为这句话已经完结，不再追加。
+  // 坑（本轮补测试时抓到的不一致）：字符类原来只有**半角** `)`，却收了**全角** `」』`——
+  // 而中文明文几乎只用全角 `）`。于是"见上文（图一）"会被补成"见上文（图一）。"，
+  // 句号跑到了括号外面，中英两侧的豁免范围不对称。半角/全角括号与书名号一并收齐。
+  if (/[。！？，、；：\.,!?;:」』』）\)】》〉]/.test(last)) return t
 
   let r = insertComma(t)
 

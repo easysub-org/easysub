@@ -252,6 +252,12 @@ export function buildApiRequest(cfg: ApiConfig, text: string,
     }
   }
   const ignored = Object.keys(extraBody).filter((k) => LOCKED_BODY_KEYS.includes(k));
+  // 坑：删除语法写的 `!messages` / `!stream` 同样被护栏拒绝，但 `!` 开头的键已在上面
+  // 的循环里从 extraBody 删掉了，永远进不了 ignored —— 用户以为删掉了、实际没生效，
+  // 而且没有任何提示。这里把被拦下的删除项补进去，兑现"不静默忽略"的承诺。
+  for (const k of deletions) {
+    if (LOCKED_BODY_KEYS.includes(k) && !ignored.includes(k)) ignored.push(k);
+  }
   const reasoning = String(cfg.reasoning || '').trim();
   const body: Record<string, any> = {
     model,

@@ -372,6 +372,13 @@ export class HelperSource {
   start(): void {
     if (this.ws) return;
     this.stopping = false;
+    // 坑：`opened` 必须**每次建连时重置**。它描述的是"这一次连接有没有 onopen 过"，
+    // 而实例可能被复用（宿主复用 / 将来改成单例）：若沿用上一轮的值，一条从没连上的
+    // 新连接会被判成"连上后掉线"→ 走 ws_closed 静音降级而不是 never_connected ERROR，
+    // 于是幽灵会话（界面在跑、永远没字幕、也不报错）又回来了。
+    // sampleRate 同理：新连接的 hello 会重新声明，但建连时先归零更稳妥。
+    this.opened = false;
+    this.sampleRate = HELPER_SAMPLE_RATE;
     this.log(`连接桌面助手 127.0.0.1:${this.opts.port}`);
     let ws: WebSocket;
     try {

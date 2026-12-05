@@ -117,7 +117,32 @@ export function sendToHost(msg: any): Promise<any> {
 export function onHostMessage(handler: MsgHandler): void {
   if (IS_EXTENSION) {
     chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any) => {
-      if (handler(msg) === true) return true;
+      // 坑：不能只判 `handler(msg) === true` —— 宿主 handler 允许返回 Promise
+      // （web/host.ts 的 GET_STATUS 就是异步回源 storage），而 handler 返回的
+      // Promise 既不会等于 true、也不会自动把值送回去，于是应答通道被静默丢弃。
+      // 这里两种返回都接住：
+      //   · Promise → 必须 return true 保持通道打开，resolve 后再 sendResponse；
+      //   · 同步返回 undefined → 该 handler 不认这条消息，让后面的监听器接；
+      //   · 其它同步值 → 立刻作为应答。
+      let ret: any;
+      try {
+        ret = handler(msg);
+      } catch (e) {
+        console.error('[EasySub] 消息处理异常', e);
+        return undefined;
+      }
+      if (ret && typeof ret.then === 'function') {
+        ret.then(
+          (value: any) => { try { sendResponse(value); } catch { /* 通道已关 */ } },
+          (e: any) => {
+            console.error('[EasySub] 异步消息处理异常', e);
+            try { sendResponse(undefined); } catch { /* 通道已关 */ }
+          },
+        );
+        return true;   // 保持通道打开，等 Promise 落地
+      }
+      if (ret === undefined) return undefined;
+      sendResponse(ret);
       return undefined;
     });
     return;

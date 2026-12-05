@@ -106,6 +106,30 @@ test('两条护栏：messages / stream 不允许被用户覆盖，但会回报 i
   assert.deepEqual(req.ignored.sort(), ['messages', 'stream']);
 });
 
+// 坑：删除语法写的 `!messages` / `!stream` 同样被护栏拒绝，但 `!` 键在解析阶段就被从
+// extraBody 里移除了 —— 以前的 ignored 只从 extraBody 取，于是这两个**永远不会**出现在
+// ignored 里：用户以为删掉了、实际没生效，而且没有任何提示。
+// 这条用例钉住"护栏拦下的删除项也必须回报"。
+test('删除语法 !messages / !stream 被拦下时，同样进 ignored（不静默失效）', () => {
+  const req = buildApiRequest({
+    ...baseCfg,
+    bodyText: '!messages\n!stream',
+  }, 'hi', 'auto');
+  assert.equal(req.body.stream, false, 'stream 依旧钉死 false');
+  assert.equal(req.body.messages[1].content, 'hi', '正文依旧是我们给的句子');
+  assert.deepEqual(req.ignored.sort(), ['messages', 'stream'],
+    '被护栏拒绝的删除项必须回报，否则用户无法察觉没生效');
+});
+
+test('删除语法对普通字段仍然有效（护栏不应误伤正常删除）', () => {
+  const req = buildApiRequest({
+    ...baseCfg,
+    bodyText: '!temperature',
+  }, 'hi', 'auto');
+  assert.equal('temperature' in req.body, false, '!temperature 应当真的删掉默认注入的字段');
+  assert.deepEqual(req.ignored, [], '正常删除不该被当成被忽略项');
+});
+
 test('key 非空 → 默认带上 Authorization；用户可用附加头覆盖（例如 Azure 的 api-key）', () => {
   const withKey = buildApiRequest({ ...baseCfg, key: 'sk-123' }, 'hi', 'auto');
   assert.equal(withKey.headers.Authorization, 'Bearer sk-123');

@@ -21,8 +21,12 @@ import { probeBundledResource } from './platform';
 import type { TranslateApiSettings } from './translate-api';
 
 //: 在途翻译的兜底上限（毫秒）：超过就放行队列 —— 见 armTranslateWatchdog。
-//: 取 25 秒：比 worker 自己的 15 秒请求超时更宽，正常慢模型不会误伤，但"永远 pending"一定会被兜住。
-const TRANSLATE_WATCHDOG_MS = 25000;
+//: 坑：必须**大于** translation-worker 的 TRANSLATE_JOB_TIMEOUT_MS（60 秒）。
+//: 曾经的 25 秒只覆盖了 worker 里 15 秒的单次 HTTP 超时，漏算了内置模型首次加载
+//: （216MB，冷盘可达数十秒）与 60 秒的 job 兜底 —— 于是引擎先放弃、递增 transGen 并重入队，
+//: 同一句在 worker 串行链里再排一条，而两条回包都因 gen 不匹配被丢弃（其中一条本该被采用）。
+//: 现在让 worker 的兜底先响：它能回一条明确的失败，引擎按退避正常重试。
+const TRANSLATE_WATCHDOG_MS = 75000;
 //: 「实时跟句」**不做固定节流**（用户明确要求）：天然节流来自"一次只有一条在途" ——
 //: 上一句译文回来才发下一句。快模型自然快、慢模型自然慢，不堆积也不并发压垮服务。
 
@@ -1583,7 +1587,10 @@ export function displayCase(text: string): string {
 }
 
 export function normalizeForTranslate(text: string): string {
-  const full = /[\uFF0C\u3002\uFF1F\uFF01\uFF1B\uFF1A\u201C\u201D\u2018\u2019\uFF08\uFF09\u3010\u3011]/;
+  // 坑：这组正则**必须带 g** —— 漏掉时 String.replace 只替换第一个全角标点，
+  // 长句里后面所有「，。？！」都原样送进翻译模型，等于这条规范化基本没生效。
+  // （字符类无捕获组、回调只收单个参数，所以 g 不会带来 lastIndex 状态问题。）
+  const full = /[\uFF0C\u3002\uFF1F\uFF01\uFF1B\uFF1A\u201C\u201D\u2018\u2019\uFF08\uFF09\u3010\u3011]/g;
   const half = {
     '\uFF0C': ',', '\u3002': '.', '\uFF1F': '?', '\uFF01': '!', '\uFF1B': ';', '\uFF1A': ':',
     '\u201C': '"', '\u201D': '"', '\u2018': "'", '\u2019': "'", '\uFF08': '(', '\uFF09': ')',

@@ -70,8 +70,8 @@ export function appendTranscript(
 // 换句后的定稿译文挂到历史原句上。旧实现无条件挂"末条"：一旦识别端积压
 // （慢速机器/长句推理），TRANSLATION_FINAL 迟到时面板里可能已插入了更新的句子，
 // 译文就会被挂错句——这正是"记录里部分句子翻译丢失/错位"的成因。
-// 现在条目带 seq，译文按 seq 精确配对；条目没有 seq（升级前写入的旧数据，
-// 或某次追加异常）才退回"从尾部数第 seq 条"的估算。
+// 现在条目带 seq，译文按 seq 精确配对；找不到时只对**没有 seq 的旧条目**做兜底，
+// 有 seq 但匹配不到的条目宁可放弃（说明该句已被裁剪/追加失败，挂到别的句子更糟）。
 // 走同一串行队列，避免与 appendTranscript 的读改写并发互相覆盖丢数据。
 export function attachTranscriptTranslation(text: string, seq?: number, onError?: (e: unknown) => void) {
   if (!text) return;
@@ -85,13 +85,15 @@ export function attachTranscriptTranslation(text: string, seq?: number, onError?
         for (let i = arr.length - 1; i >= 0; i--) {
           if (arr[i].seq === seq) { target = arr[i]; break; }
         }
-        // 兼容无 seq 的旧条目：退回"从尾部数第 seq 条"的旧估算。
-        // 坑：只有"一条都没漏"时这个估算才成立——裁剪过最老条目、或某次追加失败，
-        // 尾部对齐就整体错位、译文挂到别的句子上（这正是要改成精确匹配的原因）。
-        if (!target) {
-          const backIdx = arr.length - seq;
-          if (backIdx >= 0 && backIdx < arr.length) target = arr[backIdx];
-        }
+        // 兼容无 seq 的旧条目。
+        // 坑：原先按 `arr.length - seq` 反推，语义整个反了 —— 那算的是"从尾部数第 seq 条"，
+        // 而 seq=1 是本会话**最老**的句子；且 seq 是会话内序号、arr 是跨会话全量，只有
+        // 在"库里恰好只剩本会话、且一条不漏"时才勉强自洽。实际路径上它几乎从不命中正确
+        // 条目，反而可能把译文挂到别的句子上。
+        // 改用"最早一条尚无译文的**无 seq 旧条目**"（FIFO 缺口）。
+        // 注意只允许匹配 legacy 条目：有 seq 的条目说明是新版数据，精确匹配失败通常是
+        // 它已被裁剪/追加失败；此时挂到任意一条旧句子上会造成错误归属，宁可放弃这条译文。
+        if (!target) target = arr.find((e) => e.seq === undefined && !e.tr);
         // 坑：命中条目已有译文时不做任何事——不许挪位到"末条"，末条可能是更新的句子。
       } else {
         target = arr[arr.length - 1]; // 无 seq 的旧消息：退回"末条"旧语义
@@ -106,6 +108,21 @@ export function attachTranscriptTranslation(text: string, seq?: number, onError?
 
 export function clearTranscript(): Promise<void> {
   queue = queue.then(() => storage.remove(TRANSCRIPT_KEY)).then(() => undefined, () => undefined);
+  return queue;
+}
+
+/**
+ * 等待当前已入队的读改写全部落地。
+ *
+ * 存在理由：`appendTranscript` / `attachTranscriptTranslation` 是**发出去就不管**的
+ *（fire-and-forget，调用点不 await），而它们共用一条串行队列。需要"确定写完了"的场合
+ * 就必须有个屏障：
+ *   · 单测（tests/transcript-store.test.mjs）——否则断言会跑在任务之前；
+ *   · 将来的导出/关闭页面流程（先 drain 再读，避免漏掉最后一句）。
+ * 追加到队尾，所以返回的 promise 一定在**此前入队的全部任务**之后完成。
+ */
+export function drainTranscriptQueue(): Promise<void> {
+  queue = queue.then(() => undefined, () => undefined);
   return queue;
 }
 
