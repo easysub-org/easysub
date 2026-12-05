@@ -107,12 +107,17 @@ function setup() {
 type LoadResult = { pipe?: Pipe; missing?: boolean; error?: string };
 const loadCache: Record<string, LoadResult> = {};
 let lastNoModelDebug: any = null;
+//: 最近一次 API 请求里被护栏忽略的字段（messages/stream）。随 TRANSLATION 回包带给引擎记日志。
+let lastIgnored: string[] = [];
 
 async function getPipeline(modelId: string): Promise<LoadResult> {
   if (loadCache[modelId]) return loadCache[modelId];
   const keys = await listModelKeys();
-  if (!keys.some(k => k.includes('opus-mt'))) {
-    lastNoModelDebug = { keyCount: keys.length, sample: keys.slice(0, 6) };
+  // 必须按**当前方向的具体模型目录**判断：发布包允许只装 en-zh 或 zh-en 一个方向。
+  // 以前只要库里有任意 opus-mt 键就继续，缺另一个方向时 pipeline() 会抛"文件缺失"，
+  // 被记忆化成可重试 error → 引擎无限重试，却永远不会提示用户去装缺失方向。
+  if (!keys.some(k => k.split('/').includes(modelId))) {
+    lastNoModelDebug = { keyCount: keys.length, sample: keys.slice(0, 6), modelId };
     console.log('[translation-worker] no-model', JSON.stringify({ modelId, ...lastNoModelDebug }));
     // 坑：缺模型**不记忆化**。用户在会话中途导入模型是正常操作，记忆化会让同一个
     // worker 永远报 no-model（只能重启会话）。每次重查一遍 IndexedDB 键表只要几毫秒；
@@ -139,7 +144,8 @@ async function getPipeline(modelId: string): Promise<LoadResult> {
 async function translateViaApi(text: string, direction: 'auto' | 'zh-en' | 'en-zh',
                                maxNewTokens: number): Promise<string | null> {
   if (!apiConfig) throw new Error('API 未配置：请在面板「实时翻译 → 翻译来源」里填地址与模型名');
-  const { url, headers, body } = buildApiRequest(apiConfig, text, direction, maxNewTokens);
+  const { url, headers, body, ignored } = buildApiRequest(apiConfig, text, direction, maxNewTokens);
+  lastIgnored = ignored;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
   const t0 = Date.now();
@@ -224,7 +230,12 @@ async function translate(text: string, direction: 'auto' | 'zh-en' | 'en-zh', ma
   const first = (Array.isArray(out) ? out[0] : out) as any;
   const result = first?.translation_text ?? first?.generated_text ?? '';
   console.log('[translation-worker] result', JSON.stringify(result).slice(0, 120));
-  return result.trim() || null;
+  const trimmed = String(result).trim();
+  // 坑：空输出不是"缺模型"。以前这里返回 null，worker 把它标成 reason:'no-model'，
+  // 引擎据此永久关闭整场翻译并提示"去安装模型"（模型明明装着）。空生成通常是模型/输入
+  // 退化，应该按普通失败重试，而不是变成永久态。
+  if (!trimmed) throw new Error('翻译模型返回空译文（模型或输入异常），本句将重试');
+  return trimmed;
 }
 
 let msgId = 0;
@@ -244,7 +255,16 @@ self.onmessage = (e: MessageEvent) => {
   // 模型（重新）导入后由宿主转发：清掉失败/缺模的加载缓存，让下一句直接用上新模型，
   // 正在运行的会话无需重启。成功的 pipeline 缓存也可安全清除——下次按需重载。
   if (msg.type === 'RESET_MODEL_CACHE') {
-    for (const k of Object.keys(loadCache)) delete loadCache[k];
+    for (const k of Object.keys(loadCache)) {
+      // 直接删缓存会把旧 pipeline 持有的 onnxruntime session 留在 wasm 堆里；
+      // 反复导入/切换模型时内存只增不减。transformers.js 的 Pipeline 有 dispose()，
+      // 调用它释放；老版本没有该方法时静默跳过。
+      try {
+        const disposed = (loadCache[k] as any)?.pipe?.dispose?.();
+        if (disposed && typeof disposed.then === 'function') void disposed.catch(() => {});
+      } catch { /* 已释放/版本无 dispose */ }
+      delete loadCache[k];
+    }
     setupError = null;
     return;
   }
@@ -277,6 +297,7 @@ self.onmessage = (e: MessageEvent) => {
   const gen = msg.gen;
   workChain = workChain.then(async () => {
     let timeoutTimer: any = null;
+    lastIgnored = [];   // 每个任务独立；内置模型路径不会设置它，避免吃上一条 API 的残留
     try {
       const text = await Promise.race([
         translate(String(msg.text ?? ''), msg.direction || 'auto', msg.maxNewTokens ?? 128),
@@ -294,9 +315,10 @@ self.onmessage = (e: MessageEvent) => {
         error: null,
         test: msg.test,
         debug: text == null ? lastNoModelDebug : null,
+        ignored: lastIgnored,
       });
     } catch (err: any) {
-      postMessage({ type: 'TRANSLATION', id, kind, seq, epoch, gen, text: null, ok: false, reason: 'error', error: err?.message || String(err), test: msg.test });
+      postMessage({ type: 'TRANSLATION', id, kind, seq, epoch, gen, text: null, ok: false, reason: 'error', error: err?.message || String(err), test: msg.test, ignored: lastIgnored });
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
     }

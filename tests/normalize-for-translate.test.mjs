@@ -22,6 +22,7 @@ const { normalizeForTranslate, sentenceCase } = await import('../src/asr-engine.
 test('一次性替换**所有**全角标点（漏 g 时只有第一个会被换）', () => {
   assert.equal(normalizeForTranslate('你好，世界。再见！'), '你好,世界.再见!');
   assert.equal(normalizeForTranslate('甲；乙：丙'), '甲;乙:丙');
+  assert.equal(normalizeForTranslate('甲、乙、丙'), '甲,乙,丙', '顿号也要规范化');
   assert.equal(normalizeForTranslate('（括号）【方括号】'), '(括号)[方括号]');
 });
 

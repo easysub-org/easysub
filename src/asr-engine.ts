@@ -170,17 +170,22 @@ export class AsrEngine {
    * 该句**永远没有定稿译文**（显示与落库都缺）。这里按"定稿是否真的交付过"来判。
    */
   private finalDoneBySeq = new Set<number>();
+  /** 已耗尽重试次数的句号：不再自动重投，避免确定性失败永久占用在途槽。 */
+  private gaveUpFinalBySeq = new Set<number>();
+  private static readonly MAX_TRANSLATE_ATTEMPTS = 4;
   private translateWarned = false;
+  /** 「被护栏忽略的请求字段」只提示一次，避免每句翻译都刷日志。 */
+  private translateIgnoredWarned = false;
 
   // 当前识别句的序号（从 1 起）。随 SENTENCE_DONE 递增，随每次 TRANSLATE 消息带给 worker，
   // worker 结果原样回传 → 显示端据此把译文路由到"当前句行"还是"上一句行"。
   private sentenceSeq = 1;
 
   // —— 优先级队列状态 ——
-  private inFlight: { kind: 'final' | 'stream'; seq: number; text: string } | null = null;
+  private inFlight: { kind: 'final' | 'stream'; seq: number; text: string; attempts?: number } | null = null;
   private lastFinalTexts = new Map<number, string>();
   private transQueue: TransJob[] = [];
-  private streamSlot: { text: string; seq: number } | null = null;
+  private streamSlot: { text: string; seq: number; attempts?: number } | null = null;
   private bestBySeq = new Map<number, string>();
   // backlog 上限：极端慢速下最多积压这些句的补译，防内存无界增长。
   private static readonly BACKLOG_MAX = 8;
@@ -484,7 +489,12 @@ export class AsrEngine {
   resendCurrentText() {
     if (this.lastText || this.prevSentence) {
       const display = displayCase(this.lastText);
-      this.sink.toDisplay({ type: 'OVERLAY_TEXT', prev: this.prevSentence, current: display });
+      // 带上当前已完成句号：浮窗因 SW 回收重载后 lastDoneSeq 归零，需要靠这条
+      // RESEND 把显示端与引擎的序号重新对齐，否则新句流式译文会被丢弃/错挂。
+      this.sink.toDisplay({
+        type: 'OVERLAY_TEXT', prev: this.prevSentence, current: display,
+        seq: Math.max(0, this.sentenceSeq - 1),
+      });
       this.sink.toDisplay({ type: 'TEXT_CHANGED', text: display });
       this.sink.toPanel({ type: 'TEXT_CHANGED', text: display });
     }
@@ -621,7 +631,11 @@ export class AsrEngine {
   //   - FINAL：定稿译文写 bestBySeq 并立即下发（SENTENCE_DONE 之后显示端都在等它）；
   //   - STREAM：中间态译文只在"该句尚未定稿"时下发，且绝不覆盖更优的定稿；
   //   - BACKLOG：以往句的补译定稿，写 bestBySeq + 下发，顺序无所谓。
-  private onTranslationResult(job: { kind: 'final' | 'stream'; seq: number; text: string }, m: any) {
+  private onTranslationResult(job: { kind: 'final' | 'stream'; seq: number; text: string; attempts?: number }, m: any) {
+    if (Array.isArray(m.ignored) && m.ignored.length && !this.translateIgnoredWarned) {
+      this.translateIgnoredWarned = true;
+      this.log(`翻译 API 请求字段被忽略（messages/stream 固定不可覆盖）: ${m.ignored.join(', ')}`);
+    }
     const prev = this.bestBySeq.get(job.seq);
     if (m.ok && m.text) {
       // 成功一次就把退避复位（用户要求：成功回到 500ms）
@@ -654,7 +668,7 @@ export class AsrEngine {
       // 盲审 S1（major）：**失败的 job 必须重新入队**。以前这里只设退避窗口、把 job 丢掉，
       // 于是"重试"只对**之后新产生**的任务生效 —— 该句最多靠下一句的 backlog 兜一次，
       // 再失败就永久丢失译文（显示少一句、导出 SRT/TXT 少一行，且没有任何提示）。
-      this.requeueTranslateJob(job.kind, job.seq, job.text);
+      this.requeueTranslateJob(job.kind, job.seq, job.text, job.attempts ?? 0);
       // 指数退避（用户要求）：500ms → 1s → 2s … 上限 30s；失败期间的新提交都会等到窗口打开。
       this.translateNextAttemptAt = now + this.translateBackoffMs;
       this.translateBackoffMs = Math.min(this.translateBackoffMs * 2, 30000);
@@ -697,7 +711,7 @@ export class AsrEngine {
     // 所以"上一句译文回来之后才发下一句"就是天然节流：慢模型自然慢，不会堆积、也不会
     // 并发压垮服务。刻意**不加时间窗**（用户明确要求：500ms 那种固定节流太伤体验）。
     if (!job && this.streamSlot && this.translationTiming === 'stream') {
-      job = { kind: 'stream', seq: this.streamSlot.seq, text: this.streamSlot.text, at: Date.now() };
+      job = { kind: 'stream', seq: this.streamSlot.seq, text: this.streamSlot.text, at: Date.now(), attempts: this.streamSlot.attempts };
       fromSlot = true;
     }
     // 优先级 3：以往积压补译（当前句无待翻文本时的空档里跑，worker 不空转）。
@@ -715,7 +729,7 @@ export class AsrEngine {
     if (!job) return;
     if (fromSlot) this.streamSlot = null;
     else if (idx >= 0) this.transQueue.splice(idx, 1);
-    this.inFlight = { kind: job.kind === 'backlog' ? 'final' : job.kind, seq: job.seq, text: job.text };
+    this.inFlight = { kind: job.kind === 'backlog' ? 'final' : job.kind, seq: job.seq, text: job.text, attempts: job.attempts };
     this.armTranslateWatchdog(job.seq);
     if (this.inFlight.kind === 'stream') this.lastStreamSubmitAt = Date.now();
     // 坑（盲审 minor）：这里以前每次提交都打一行（含原文前 24 字）→ 跟句模式下每秒数条，
@@ -767,7 +781,7 @@ export class AsrEngine {
       // （流式半截已进 bestBySeq，会让 backlog 兜底被抑制）。
       const abandoned = this.inFlight;
       this.inFlight = null;
-      if (abandoned) this.requeueTranslateJob(abandoned.kind, abandoned.seq, abandoned.text);
+      if (abandoned) this.requeueTranslateJob(abandoned.kind, abandoned.seq, abandoned.text, abandoned.attempts ?? 0);
       this.pumpTranslate();
     }, TRANSLATE_WATCHDOG_MS);
   }
@@ -842,7 +856,9 @@ export class AsrEngine {
     // 并复用了这只 worker（init 会把归属字段清掉），此时杀它不是取消测试，而是把整场
     // 会话的翻译链路打断 —— 后续 translateStream/Final 会因 !translateWorker 永久静默。
     if (this.testOwnedWorker && this.translateWorker && this.translateWorker === this.testWorker) {
-      this.resetTranslationState();
+      // 只清翻译队列/在途状态；绝不能把共享的 sentenceSeq 归 1 —— 会话还在跑，
+      // 句子序号回绕会让面板把所有历史条目的 seq 抹掉、迟到译文错挂/丢失。
+      this.resetTranslationState(false);
       this.translateWorker.terminate();
       this.translateWorker = null;
     }
@@ -868,31 +884,41 @@ export class AsrEngine {
    * 守住"一次只有一条在途"：只是入队，泵仍受 inFlight 与退避窗口约束。
    * 定稿任务只在**还没交付过定稿**时才重入队；流式任务只对当前句重投（旧句的中间态没意义）。
    */
-  private requeueTranslateJob(kind: 'final' | 'stream', seq: number, text: string) {
+  private requeueTranslateJob(kind: 'final' | 'stream', seq: number, text: string, attempts = 0) {
     if (!text) return;
-    if (kind === 'stream') {
-      if (seq === this.sentenceSeq) this.streamSlot = { text, seq };
+    const nextAttempts = attempts + 1;
+    if (nextAttempts >= AsrEngine.MAX_TRANSLATE_ATTEMPTS) {
+      if (kind === 'final') {
+        this.gaveUpFinalBySeq.add(seq);
+        this.log(`[译] seq=${seq} 连续失败 ${nextAttempts} 次，放弃本句翻译（避免永久占用在途槽）`);
+      }
       return;
     }
-    if (this.finalDoneBySeq.has(seq)) return;
+    if (kind === 'stream') {
+      if (seq === this.sentenceSeq) this.streamSlot = { text, seq, attempts: nextAttempts };
+      return;
+    }
+    if (this.finalDoneBySeq.has(seq) || this.gaveUpFinalBySeq.has(seq)) return;
     if (this.transQueue.some(j => j.seq === seq && j.kind === 'final')) return;
-    this.transQueue.push({ kind: 'final', seq, text, at: Date.now() });
+    this.transQueue.push({ kind: 'final', seq, text, at: Date.now(), attempts: nextAttempts });
   }
 
-  private resetTranslationState() {
+  private resetTranslationState(resetSentenceSeq = true) {
     this.inFlight = null;
     this.transQueue.length = 0;
     this.streamSlot = null;
     this.bestBySeq.clear();
     this.finalDoneBySeq.clear();
+    this.gaveUpFinalBySeq.clear();
     this.lastFinalTexts.clear();
-    this.sentenceSeq = 1;
+    if (resetSentenceSeq) this.sentenceSeq = 1;
     this.transGen++;
     // 盲审 S3（major，Web 版）：退避状态必须**跨会话复位**。Web 宿主的 engine 实例跨会话复用
     // （web/host.ts 懒建后不销毁），上一场最后一次失败会把退避推进到最长 30 秒 ——
     // 用户"改好配置、重启会话"，开头半分钟一个字都不翻，极易被判成随机故障。
     this.translateBackoffMs = 500;
     this.translateNextAttemptAt = 0;
+    this.translateIgnoredWarned = false;
     if (this.streamThrottleTimer) {
       clearTimeout(this.streamThrottleTimer);
       this.streamThrottleTimer = null;
@@ -921,6 +947,7 @@ export class AsrEngine {
   // 用户会以为"开了没反应"。这里补上：开关打开且尚无 worker 就建一个，本场立即开始出译文。
   notifyTranslationModelImported() {
     this.translateWarned = false;
+    this.gaveUpFinalBySeq.clear();   // 模型换了/修好了：之前放弃的句子可以再试
     if (this.translateEnabled) this.ensureTranslateWorker();
     this.translateWorker?.postMessage({ type: 'RESET_MODEL_CACHE' });
   }
@@ -949,6 +976,7 @@ export class AsrEngine {
       return;
     }
     this.translateWarned = false;
+    this.gaveUpFinalBySeq.clear();   // 重新打开翻译/换配置：清掉放弃集合
     this.ensureTranslateWorker();
     this.sendTranslateConfig();
     // 刚打开时把"当前这一句"补进去：否则要等到下一句才有译文，用户以为没生效
@@ -969,6 +997,7 @@ export class AsrEngine {
   // 定稿：句子结束翻一次并记录。定稿只是"最高优先级入队"：在途的中间态跑完后，
   // worker 下一条立即翻本定稿；同时该句积压的流式任务全部作废。
   private translateFinal(text: string) {
+    if (this.gaveUpFinalBySeq.has(this.sentenceSeq)) return;
     if (!this.translateEnabled || !this.translateWorker || this.translateWarned || !text) return;
     const seq = this.sentenceSeq;
     // 坑：不能清 inFlight！worker 里那条 stream 请求还在跑，清了之后泵会把 final
@@ -985,6 +1014,7 @@ export class AsrEngine {
 
   private translateBacklog(seq: number, text: string) {
     if (!this.translateEnabled || !this.translateWorker || this.translateWarned || !text) return;
+    if (this.gaveUpFinalBySeq.has(seq)) return;
     if (this.bestBySeq.get(seq) === normalizeForTranslate(text)) return;
     const existing = this.transQueue.find(j => j.seq === seq && j.kind === 'backlog');
     if (existing) { existing.text = normalizeForTranslate(text); return; }
@@ -1555,6 +1585,7 @@ interface TransJob {
   seq: number;
   text: string;
   at: number;
+  attempts?: number;
 }
 
 export interface TranslateTestResult {
@@ -1590,9 +1621,9 @@ export function normalizeForTranslate(text: string): string {
   // 坑：这组正则**必须带 g** —— 漏掉时 String.replace 只替换第一个全角标点，
   // 长句里后面所有「，。？！」都原样送进翻译模型，等于这条规范化基本没生效。
   // （字符类无捕获组、回调只收单个参数，所以 g 不会带来 lastIndex 状态问题。）
-  const full = /[\uFF0C\u3002\uFF1F\uFF01\uFF1B\uFF1A\u201C\u201D\u2018\u2019\uFF08\uFF09\u3010\u3011]/g;
+  const full = /[\uFF0C\u3001\u3002\uFF1F\uFF01\uFF1B\uFF1A\u201C\u201D\u2018\u2019\uFF08\uFF09\u3010\u3011]/g;
   const half = {
-    '\uFF0C': ',', '\u3002': '.', '\uFF1F': '?', '\uFF01': '!', '\uFF1B': ';', '\uFF1A': ':',
+    '\uFF0C': ',', '\u3001': ',', '\u3002': '.', '\uFF1F': '?', '\uFF01': '!', '\uFF1B': ';', '\uFF1A': ':',
     '\u201C': '"', '\u201D': '"', '\u2018': "'", '\u2019': "'", '\uFF08': '(', '\uFF09': ')',
     '\u3010': '[', '\u3011': ']',
   } as Record<string, string>;

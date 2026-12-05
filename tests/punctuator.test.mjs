@@ -33,6 +33,14 @@ test('模型推理抛异常 → 回退规则标点，绝不丢句', () => {
   assert.ok(/[。！？]$/.test(out), `回退结果应以句末标点收尾，实际：${out}`);
 });
 
+test('模型返回空串 → 回退规则标点，绝不产出空句', () => {
+  // WASM 侧空指针会返回 ''，不是 throw；以前空串被当成功结果，整句字幕会被擦掉。
+  globalThis.__punctuator = { addPunct: () => '' };
+  const out = addPunctuation('今天天气不错');
+  withoutModel();
+  assert.ok(out.length > 0 && /[。！？]$/.test(out), `空结果必须回退规则标点，实际：${out}`);
+});
+
 test('模型不可用（未加载）→ 同样走规则标点', () => {
   withoutModel();
   const out = addPunctuation('我们开始吧');

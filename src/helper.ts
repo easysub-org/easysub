@@ -408,6 +408,10 @@ export class HelperSource {
       // onerror 之后一定会有 onclose，报错统一放 onclose，避免重复弹两次
     };
     ws.onclose = () => {
+      // 坑：WebSocket.close() 的回调是异步的。stop() 后立刻 start() 时，旧连接迟到的
+      // onclose 会无条件把 this.ws 清成 null —— 清掉刚建立的新连接，然后按旧连接状态
+      // 报错，正好复现"停止后马上开始却连不上/幽灵会话"。只处理当前连接的事件。
+      if (this.ws !== ws) return;
       this.ws = null;
       if (this.stopping) return;
       // 坑（用户澄清的规则："没连上就不该开始"）：**从没连上过**与"连上后断了"必须分开——

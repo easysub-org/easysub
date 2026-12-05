@@ -47,6 +47,13 @@ test('normalizeChatUrl：host:port / …/v1 / 完整端点 / 尾斜杠 都归一
                'https://api.openai.com/v1/chat/completions');
   // 有些网关只到 /completions
   assert.equal(normalizeChatUrl('http://x/v1/completions'), 'http://x/v1/chat/completions');
+  // 带查询串/片段的完整端点不能被再追加 /v1/chat/completions（Azure OpenAI 等）
+  assert.equal(normalizeChatUrl('https://x.openai.azure.com/openai/deployments/d/chat/completions?api-version=2024-02-01'),
+               'https://x.openai.azure.com/openai/deployments/d/chat/completions?api-version=2024-02-01');
+  assert.equal(normalizeChatUrl('http://127.0.0.1:11434/v1?x=1'),
+               'http://127.0.0.1:11434/v1/chat/completions?x=1');
+  assert.equal(normalizeChatUrl('https://api.example.com/v1/chat/completions#frag'),
+               'https://api.example.com/v1/chat/completions#frag');
   assert.throws(() => normalizeChatUrl('   '), /为空/);
 });
 

@@ -102,10 +102,21 @@ export function normalizeChatUrl(base: string): string {
       /^[a-z0-9-]+$/.test(host);
     url = (isLocal ? 'http://' : 'https://') + url;
   }
-  if (/\/chat\/completions$/i.test(url)) return url;
-  if (/\/completions$/i.test(url)) return url.replace(/\/completions$/i, '/chat/completions');
-  if (!/\/v\d+$/i.test(url)) url += '/v1';
-  return url + '/chat/completions';
+  // 查询串/片段必须从路径判断里剥离后再拼回：Azure OpenAI 的完整端点形如
+  // `.../chat/completions?api-version=2024-02-01`，旧正则用 `$` 收尾会把整串判成
+  // “不是完整端点”，再追加 /v1/chat/completions，得到 404 的错误 URL。
+  const cut = url.search(/[?#]/);
+  const pathRaw = cut < 0 ? url : url.slice(0, cut);
+  // 查询串存在时，外层 `replace(/\/+$/)` 管不到路径末尾；这里统一去掉尾斜杠。
+  const pathPart = pathRaw.replace(/\/+$/, '') || pathRaw;
+  const suffix = cut < 0 ? '' : url.slice(cut);
+  if (/\/chat\/completions$/i.test(pathPart)) return pathPart + suffix;
+  if (/\/completions$/i.test(pathPart)) {
+    return pathPart.replace(/\/completions$/i, '/chat/completions') + suffix;
+  }
+  let p = pathPart;
+  if (!/\/v\d+$/i.test(p)) p += '/v1';
+  return p + '/chat/completions' + suffix;
 }
 
 export interface ParsedLines {

@@ -33,7 +33,9 @@ interface PageAudioState {
   ctx: AudioContext | null;
   workletReady: boolean;
   graphs: WeakMap<HTMLMediaElement, PageAudioGraph>;
-  elements: Set<HTMLMediaElement>;
+  elements: WeakSet<HTMLMediaElement>;
+  /** 已接入元素计数：WeakSet 没有 size，诊断只用到数量。 */
+  attachedCount: number;
   /** 混音总线 + 唯一的 worklet 节点（所有媒体元素汇到这里，避免多节点交错/多份 worklet）。 */
   mix: GainNode | null;
   tap: AudioWorkletNode | null;
@@ -57,7 +59,8 @@ function createState(): PageAudioState {
     ctx: null,
     workletReady: false,
     graphs: new WeakMap(),
-    elements: new Set(),
+    elements: new WeakSet(),
+    attachedCount: 0,
     mix: null,
     tap: null,
     chunks: 0,
@@ -196,7 +199,8 @@ async function attach(el: HTMLMediaElement): Promise<void> {
     source.connect(state.mix);
     state.graphs.set(el, { node: state.tap });
     state.elements.add(el);
-    diag(`已接入媒体元素（累计 ${state.elements.size}）`);
+    state.attachedCount = (state.attachedCount || 0) + 1;
+    diag(`已接入媒体元素（累计 ${state.attachedCount}）`);
   } catch (e: any) {
     // 常见原因：该元素已被别处 createMediaElementSource 过（每元素只能一次）
     diag(`接入媒体元素失败: ${e?.message || e}`);
@@ -332,7 +336,7 @@ const msgHandler = (msg: any, _sender: any, sendResponse: any) => {
     return;
   }
   if (msg?.type === 'PAGE_AUDIO_DIAG') {
-    diag(`manual diag: media=${document.querySelectorAll('video, audio').length} graph=${state.elements.size} ` +
+    diag(`manual diag: media=${document.querySelectorAll('video, audio').length} graph=${state.attachedCount} ` +
       `worklet=${state.workletReady ? 'ok' : 'no'} chunks=${state.chunks}`);
     sendResponse({ ok: true });
   }

@@ -269,7 +269,7 @@ add_header Cross-Origin-Embedder-Policy require-corp;
 
 - **识别引擎**: [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/) WASM 离线推理
 - **模型**: Zipformer 中英双语 — [full] 全量版 (fp32, 412MB) / [lite] 轻量版 (int8, 150MB)
-- **Node**: ≥ 18.12（`copy-webpack-plugin` 的下限；CI 固定用 20）
+- **Node**: 构建 ≥ 18.12；`npm test` 需 ≥ 22.18（`registerHooks` / `--experimental-transform-types`，CI 使用 22）
 - **标点恢复**: CT-Transformer INT8 + 规则回退（流式非阻塞，句完成调模型）
 - **架构**: Chrome Extension Manifest V3
 

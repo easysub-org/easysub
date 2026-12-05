@@ -146,7 +146,10 @@ export class Overlay {
     // create() 永久早退：既画不出字幕，又让后续 OVERLAY_TOGGLE 的"复活"全部失效，
     // 表现为字幕突然消失且再也回不来（直到刷新）。此处改为发现节点已游离就重建。
     if (this.overlay && this.overlay.isConnected) return;
-    if (this.overlay) { this.overlay.remove(); this.overlay = null; }
+    // 节点已游离：走 destroy 的完整清理（尤其 latencyWrap/noticeEl 这些子节点引用）。
+    // 只把 this.overlay 置空会留下陈旧引用，addLatencyIndicator 以为“已挂载”而永久跳过，
+    // 重建后的字幕层再也没有延迟指示灯。
+    if (this.overlay) this.destroy();
     const overlay = document.createElement('div');
     overlay.id = 'tmspeech-overlay';
     this.overlay = overlay;
@@ -302,7 +305,14 @@ export class Overlay {
     this.reviewBtn = null; this.reviewPanel = null; this.reviewOpen = false;
     if (this.reviewCloseTimer) { clearTimeout(this.reviewCloseTimer); this.reviewCloseTimer = null; }
     this.latencyWrap = null; this.latencyDot = null; this.latencyText = null; this.latencyTip = null;
+    this.noticeEl = null;
     this._lastLatencyMs = null;
+    // 叠层实例在内容页里跨会话复用：不清回看缓冲的话，同一页面第二场会话会把
+    // 上一场的字幕正文展示出来（面板侧已按“新会话清旧句”处理，这里漏了）。
+    // lastDoneSeq 也要归零，否则新会话首句流式译文会被当成“更早句 backlog”。
+    this.recentSentences.length = 0;
+    this.lastDoneSeq = 0;
+    this._statusKey = '';
     if (this.saveTimer) clearTimeout(this.saveTimer);
   }
 
@@ -334,6 +344,8 @@ export class Overlay {
         break;
       case 'OVERLAY_TEXT':
         this._statusKey = '';
+        // RESEND_CURRENT_TEXT 会带 seq：浮窗/叠层重载后用它把 lastDoneSeq 和引擎对齐。
+        if (typeof msg.seq === 'number' && msg.seq >= 0) this.lastDoneSeq = msg.seq;
         this.setOverlayText(msg.prev || '', msg.current || '');
         break;
       case 'TEXT_CHANGED':
@@ -426,7 +438,12 @@ export class Overlay {
             // "最早一条无译文句"兜底（FIFO，最老的缺口最可能就是它）。
             let target: { text: string; tr?: string; seq?: number } | undefined;
             if (s > 0) target = this.recentSentences.find(x => x.seq === s && !x.tr);
-            if (!target) target = this.recentSentences.find(x => !x.tr);
+            // 只允许挂到**比 s 更早**的无译文句；不能把定稿挂到更晚/无序号条目上
+            // （重载后 lastDoneSeq 失配时这是错误归属的主要来源）。
+            if (!target) {
+              target = this.recentSentences.find((x) =>
+                !x.tr && (s <= 0 || (typeof x.seq === 'number' && x.seq < s)));
+            }
             if (target) target.tr = String(msg.text);
           }
         }
@@ -877,9 +894,15 @@ export class Overlay {
       const el = document.createElement('div');
       el.className = 'overlay-notice';
       el.title = tSync(this._lang, 'noticeDismiss');
-      // 复核 P1-3：锁定态下叠层整体是 pointer-events:none（见本文件 lockBtn/reviewBtn 的同款处理），
-      // 提示不显式开 auto 的话它的 click 永远不触发 —— "点这里关掉"就是句假话。
-      el.style.pointerEvents = 'auto';
+      // 页内叠层没有 subtitle-shell.css（.overlay-notice 只内联进浮窗模板），只靠 class
+      // 会渲染成裸文本。这里给两端共用的基础样式；浮窗 CSS 与它取值一致。
+      el.style.cssText = [
+        'position:absolute;left:8px;right:8px;top:6px;z-index:5;',
+        'font:400 12px/1.5 system-ui,sans-serif;padding:6px 9px;border-radius:8px;cursor:pointer;',
+        'color:#f9fafb;backdrop-filter:blur(6px);box-shadow:0 6px 18px rgba(0,0,0,.28);',
+        // 复核 P1-3：锁定态下叠层整体是 pointer-events:none，提示必须自己开回来。
+        'pointer-events:auto;',
+      ].join('');
       el.addEventListener('click', () => {
         this.clearNotice();
         // 复核 P1-4：会话已经停了、窗口是被刻意留下的 —— 点掉提示后如果什么都不做，
@@ -891,6 +914,8 @@ export class Overlay {
       this.noticeEl = el;
     }
     this.noticeEl.className = 'overlay-notice' + (level === 'error' ? ' error' : '');
+    // class 在页面里没有样式表，背景色由 level 直接写内联；浮窗两端保持同一观感。
+    this.noticeEl.style.background = level === 'error' ? 'rgba(153,27,27,.9)' : 'rgba(17,24,39,.84)';
     this.noticeEl.textContent = message;
   }
 

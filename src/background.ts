@@ -207,8 +207,13 @@ let pendingNotice: any = null;
 /** 给浮窗发常驻提示；窗口/端口还没就绪就先存着，等 onConnect 补发。 */
 function notifyFloating(level: 'info' | 'error', message: string) {
   const payload = { type: 'NOTICE', level, message };
+  // tab/page 音源没有浮窗，页内叠层才是唯一显示端；只发浮窗会把原因排进
+  // pendingNotice 后永远没人消费（用户只看到字幕层突然消失）。
+  if (captureTabId) sendToTab(captureTabId, payload);
   if (!floatingPort) {
-    pendingNotice = payload;
+    // 只有没有页内显示端（system/mic/helper）时才排队等浮窗端口连接；tab/page
+    // 若发送失败（content 未注入），至少日志里已有原因，不能把旧提示留给下一场。
+    if (captureTabId == null) pendingNotice = payload;
     return;
   }
   sendToFloating(payload);
@@ -217,7 +222,8 @@ function notifyFloating(level: 'info' | 'error', message: string) {
 /** 撤掉浮窗上的常驻提示（新会话开始、或原因已不成立时）。 */
 function clearFloatingNotice() {
   pendingNotice = null;
-  sendToFloating({ type: 'NOTICE', message: '' });
+  // 页内叠层与浮窗都清；否则 error 后下一场开始，页内还挂着上一场的原因。
+  sendToDisplays({ type: 'NOTICE', message: '' });
 }
 
 function sendToTab(tabId: number, msg: any) {
@@ -607,6 +613,9 @@ async function checkPendingInit(port: chrome.runtime.Port) {
 // "签发→消费"的时间窗压缩到毫秒级，根治 streamId 过期导致的 "Error starting tab capture"。
 // 仅 tab 模式有这个往返（system 模式由 offscreen 内 getDisplayMedia 直接开流，无 streamId）。
 async function handleRequestStream(tabId: number | null) {
+  // 取 streamId 是异步的：期间用户可能停止或开了新会话。旧请求的回包/失败
+  // 不能投给新会话，更不能 cleanupAll 把新会话拆掉。
+  const sessionAt = sessionEpoch;
   try {
     // 手机/平板的扩展平台没有 tabCapture（桌面扩展 API）→ 给出可执行的解释，
     // 而不是抛 "Cannot read properties of undefined (reading 'getMediaStreamId')"。
@@ -618,12 +627,15 @@ async function handleRequestStream(tabId: number | null) {
     const target = tabId ?? captureTabId;
     if (!target) throw new Error('没有可捕获的目标标签页');
     const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: target });
+    if (sessionEpoch !== sessionAt || pipelineStatus !== 'Running') return;
     offscreenPort?.postMessage({ type: 'STREAM_READY', streamId, source: 'tab' });
   } catch (e: any) {
     console.log('[TM BG] 获取音频流失败:', e?.message || e);
     // 盲审 S1（major）：这三条宿主级 ERROR 以前只 sendToPopup —— 而点开始后 popup 必然已关闭，
     // 于是"所有日志"里恰好没有原因。补齐进日志缓冲。
     logLine('error', 'app', `获取音频流失败: ${e?.message || e}`);
+    // 失败属于已经作废的旧会话时，只留日志：不能把用户刚开的新会话 cleanupAll 掉。
+    if (sessionEpoch !== sessionAt) return;
     sendToPopup({ type: 'ERROR', message: `获取音频流失败: ${e?.message || e}` });
     cleanupAll();
   }
@@ -774,10 +786,12 @@ function cleanupAll() {
   // 于是麦克风永不停止采集，tsc 还会报"两个类型没有交集"）。
   const wasMic = sessionSource === 'mic';
   const wasPage = sessionSource === 'page';
+  // 错误提示要留在唯一显示端上：tab/page 的显示端是页内叠层，不能在这里立刻销毁。
+  const keepDisplayForNotice = keepFloatingForNotice;
   sessionSource = 'tab';
   const tabId = captureTabId;
   pipelineStatus = 'Stopped';
-  hideOverlay(tabId);
+  if (!keepDisplayForNotice) hideOverlay(tabId);
   // 页面采音：让内容脚本立刻停工并断开端口。不能只依赖"端口自然断开"——会话虽然停了，
   // 内容脚本还在跑音频图（用户会以为还在采）；这里显式收尾。
   if (wasPage) {
@@ -812,7 +826,7 @@ function cleanupAll() {
   // 坑：快速「停止 → 开始」（<300ms）时，这条延时隐藏会在新会话 ensureOverlay 发出
   // 显示令之后才执行，把**同一标签页的新字幕层**重新藏起来（识别在跑却始终没有字幕）。
   // 所以触发时必须确认该标签页当前没有在跑新会话。
-  if (tabId) {
+  if (tabId && !keepDisplayForNotice) {
     setTimeout(() => {
       // 仅当这个标签页现在**没有**在跑新会话时才补发隐藏：
       // · 新会话仍在同一标签页 → 跳过（否则会把新字幕层藏掉）；
@@ -1230,7 +1244,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === 'OVERLAY_TOGGLE') {
     if (captureTabId) {
-      sendToTab(captureTabId, { type: 'OVERLAY_TOGGLE', visible: msg.visible });
+      if (msg.visible && pipelineStatus === 'Running') {
+        // 坑：本页可能从一开始就"显示字幕=关"，START 时没走 ensureOverlay → content.js
+        // 根本没注入；这里只 sendToTab 会因"没有接收端"被静默吞掉，用户勾上后页面
+        // 永远不出字幕。显示时走 ensureOverlay（探测→注入→显示）；隐藏仍可直接发。
+        void ensureOverlay(captureTabId, '用户打开字幕', true).catch(() => {});
+      } else {
+        sendToTab(captureTabId, { type: 'OVERLAY_TOGGLE', visible: msg.visible });
+      }
     } else {
       // 非 tab 音源（系统音频/麦克风/桌面助手）没有可注入的叠层，唯一显示端就是悬浮窗：
       // 这个勾选框必须真的能开关它，否则就是"点了没反应"（独立审查 M1）。
@@ -1365,16 +1386,25 @@ async function handleFloatingClosed(closedWinId: number) {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (tabId !== captureTabId || changeInfo.status !== 'complete' || pipelineStatus !== 'Running') return;
   setTimeout(async () => {
+    // 坑：这条延时任务排队时会话还在跑，300ms 后用户可能已经停止/换了标签页。
+    // 不复查状态的话，ensureOverlay 会把已经隐藏的字幕层重新显示出来。
+    if (tabId !== captureTabId || pipelineStatus !== 'Running') return;
     // 坑：executeScript 每次都会注入一份全新的 content.js 副本，而每份副本都会创建
     // 自己的字幕层——不加探测就直接注入，导航几次就叠几层悬浮字幕。先 PING 再注入。
     // 另外（用户实测：切换/刷新后"音频还在、字幕层整块消失"）：这里必须走 ensureOverlay ——
     // 它会重试注入、把每一步成败写进日志，并用 await 发送显示令 + 补一次。
     // 原来这里是"探测一次 + 静默 catch + fire-and-forget 发送"，导航竞态下会静默丢掉整个字幕层。
     await ensureOverlay(tabId, '页面已导航');
+    // ensureOverlay 内部有 PING/注入重试，跨多个 await；期间用户仍可能停止或切走。
+    // 若已停止/切走，它可能刚把叠层显示出来；补一条隐藏，避免留下孤儿字幕层。
+    if (tabId !== captureTabId || pipelineStatus !== 'Running') {
+      hideOverlay(tabId);
+      return;
+    }
     // 页面音源：整页刷新/导航会销毁 page-audio.js（音频图随之消失），必须**重新注入**才继续出字，
     // 否则表现为"字幕层回来了、但再也不出字幕"（用户实测）。
-    // 注意：这里只注入主帧 —— 每帧各自建图会重复采集同一路音频，且 allFrames 在含跨域 iframe
-    // 的站点（B 站）可能整体失败。
+    // 注入策略由 restartPageAudio/startPageAudioCapture 统一决定（优先所有帧以覆盖同源 iframe，
+    // 失败回退主帧）；这里不再写死"只主帧"。
     void restartPageAudio(tabId);
     // 坑（独立审查 m3）：以前无条件 visible:true —— 用户"隐藏字幕"的选择会在页面导航后
     // 被静默撤销，而 storage 里的 overlayVisible 仍是 false（勾选态与实际显示分叉）。

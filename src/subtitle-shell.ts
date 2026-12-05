@@ -173,6 +173,11 @@ export class SubtitleShell {
 
   private onPipHide = () => {
     this.pipWin = null;
+    // 用户直接关掉画中画时，pipRoot（叠层 + 工具条）已随 PiP 文档销毁；必须搬回原
+    // 窗口并重建按钮状态，否则宿主若因“保留浮窗读原因”不关窗，会留下一个纯空白窗口，
+    // 连提示的“点此关闭”和停止按钮都没有。
+    try { document.body.appendChild(this.pipRoot); } catch { /* 文档正在关闭 */ }
+    this.updatePinButton();
     this.opts.onPipClosed?.();
   };
 

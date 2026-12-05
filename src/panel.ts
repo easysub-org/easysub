@@ -33,6 +33,14 @@ const $ = (id: string) => document.getElementById(id)!;
 // 拿到 null 就跳过相关接线——这样同一份面板逻辑能安全跑在两种模板上。
 const $opt = (id: string) => document.getElementById(id);
 
+/** 模型存入 IndexedDB 后申请持久化存储：Web 托管下 best-effort 存储可能被浏览器回收。 */
+function requestPersistentStorage(): void {
+  try {
+    const p = navigator.storage?.persist?.();
+    if (p && typeof p.catch === 'function') void p.catch(() => {});
+  } catch { /* 隐私模式/不支持 */ }
+}
+
 // —— 宿主钩子 ——
 // 面板逻辑两端共用，但有两个动作只有纯 Web 版需要，且必须发生在**用户手势内**：
 //   ① 预取屏幕共享流（getDisplayMedia 要求瞬时激活，而启动链路里隔着一串 await）
@@ -477,6 +485,9 @@ const ASR_DB_KEY = '__asr_wasm_data';
 let locked = false;
 let lastStatus = 'Stopped';
 let hasStarted = false; // 是否启动过识别：区分 Hero 卡「待命」与「已停止」两种静止态
+//: 本面板已提交/恢复了会话（含模型加载期）。翻译设置实时推送用它判断，
+//: 不能只看 lastStatus='Running'：加载期乐观状态可能还没到 Running，但设置需要立即送达引擎。
+let sessionRequested = false;
 let currentLang = 'zh_CN';
 // 「显示字幕」的用户偏好（mic 音源下勾选框会被临时锁定为开：浮窗同时是采集端，
 // 隐藏它 = 麦克风采集也没了；切回其它音源时恢复用户原来的选择，不篡改偏好）。
@@ -1289,6 +1300,7 @@ function setStatus(status: string, startedAt?: number) {
   }
   // 记录当前会话态，供 chkOverlay 切换时判断"是否处于运行中"以给出对应反馈
   lastStatus = status;
+  sessionRequested = status === 'Running';
   // Hero 卡联动：光晕描边 + 大状态词（待命→聆听中→已停止）+ 计时启停
   hero.classList.toggle('Running', status === 'Running');
   if (status === 'Running') {
@@ -2170,6 +2182,7 @@ btnAsrModelDownload.onclick = async () => {
     asrModelStatus.textContent = tSync(currentLang, 'asrModelDownloadDone');
     // 直接存 Blob（IndexedDB 原生支持），避免再拷贝一份 412MB
     await saveModelBlob(ASR_DB_KEY, new Blob(chunks));
+    requestPersistentStorage();
     asrModelStatus.textContent = tSync(currentLang, 'asrModelImported');
     hostHooks()?.onModelReady?.();
     settleAsrPanel(true); // 自动继续被拦下的启动
@@ -2198,6 +2211,7 @@ asrModelPicker.onchange = async () => {
   try {
     // 直接存 File（IndexedDB 原生支持 Blob），避免 412MB arrayBuffer 拷贝
     await saveModelBlob(ASR_DB_KEY, f);
+    requestPersistentStorage();
     asrModelStatus.textContent = tSync(currentLang, 'asrModelImported');
     hostHooks()?.onModelReady?.();
     settleAsrPanel(true); // 导入成功：关面板并自动继续被拦下的启动
@@ -2614,7 +2628,9 @@ function wireTranslateApi(): void {
 }
 
 function pushTranslateLive() {
-  if (lastStatus !== 'Running') return;
+  // 用"会话已受理"而不是 lastStatus 判断：模型加载期 status 可能还是 Stopped/加载态，
+  // 此时用户勾选实时翻译必须直达引擎，否则整场按旧配置跑（用户会以为开关坏了）。
+  if (!sessionRequested) return;
   sendToHost({
     type: 'TRANSLATION_SETTINGS_LIVE',
     enabled: chkTranslate.checked,
@@ -2779,6 +2795,7 @@ modelFolderPicker.onchange = async () => {
     // worker 的后缀兜底（translation-worker.ts 的 resolveFile）可能仍读到旧文件。
     // 新写入的键本来就以 opus-mt- 开头，宽松匹配不会误删其它模型数据。
     await saveModelFilesAtomic(entries, k => k.includes('opus-mt'));
+    requestPersistentStorage();
     hasTranslateModel = true;
     translateStatus.textContent = tSync(currentLang, 'modelLoaded').replace('{n}', String(entries.length));
     if (chkTranslate.checked) buildTranslateNotice();

@@ -23,6 +23,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     sendResponse({ ok: true });
     return true;
   }
+  // 坑：background.ensureOverlay 用 sendMessage 的 resolve/reject 判断"显示令是否生效"。
+  // 以前这里处理 OVERLAY_TOGGLE 却不应答，MV3 会把 promise 判成 reject（ok===false）——
+  // 每次开始/导航都记一条"显示令重试仍失败"的假警告，还白等 250ms。
+  if (msg?.type === 'OVERLAY_TOGGLE') {
+    overlayHost.handle(msg);
+    sendResponse({ ok: true });
+    return true;
+  }
   overlayHost.handle(msg);
 });
 

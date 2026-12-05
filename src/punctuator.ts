@@ -148,7 +148,15 @@ export function addPunctuation(text: string): string {
   const p = (window as any).__punctuator
   if (p) {
     try {
-      return p.addPunct(text.trim())
+      const out = p.addPunct(text.trim())
+      // 坑：WASM 侧 C++ 返回空指针时 copyTextAndFree 会返回空串（不是抛异常）。
+      // 空串必须同样回退规则标点；否则整句变成空句：字幕被擦掉、转写落空条目、
+      // 该句也永远不会进入翻译。
+      if (typeof out === 'string' && out.trim()) return out
+      if (!punctWarned) {
+        punctWarned = true
+        console.warn('[EasySub] 标点模型返回空结果，本句回退规则标点')
+      }
     } catch (e) {
       if (!punctWarned) {
         punctWarned = true
