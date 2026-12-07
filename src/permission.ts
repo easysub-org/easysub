@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 hcz1017
 import { getLang, setLang, tSync } from './i18n';
+import { MIC_GRANTED_KEY, storage } from './platform';
 
 const statusEl = document.getElementById('status')!;
 const btn = document.getElementById('btnGrant') as HTMLButtonElement;
@@ -19,6 +20,8 @@ function setStatusLine(text: string, cls: '' | 'ok' | 'err') {
 }
 
 let currentLang = 'zh_CN';
+//: 状态行当前显示的是"已授权"这一态（切换语言时要按新语言重画；请求中/失败保持原样即可）
+let showingGranted = false;
 
 async function applyLang() {
   currentLang = await getLang();
@@ -27,6 +30,7 @@ async function applyLang() {
   document.getElementById('permissionDesc')!.textContent = tr('permissionDesc');
   document.getElementById('permissionBtnText')!.textContent = tr('permissionGrant');
   btnLang.textContent = tr('langSwitch');
+  if (showingGranted) setStatusLine(tr('permissionGranted'), 'ok');
 }
 
 btnLang.onclick = async () => {
@@ -38,12 +42,16 @@ btnLang.onclick = async () => {
 btn.onclick = async () => {
   btn.disabled = true;
   const tr = (key: string) => tSync(currentLang, key);
+  showingGranted = false;
   setStatusLine(tr('permissionRequesting'), '');
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     stream.getTracks().forEach(t => t.stop());
     setStatusLine(tr('permissionGranted'), 'ok');
-    chrome.storage.local.set({ micGranted: true });
+    showingGranted = true;
+    // 台账 S3：这个标记以前只写不读。现在 panel.ts 的麦克风错误模态会读它，
+    // 决定「打开授权页」是不是首选动作（从没授权过 → 首选）。
+    void storage.set({ [MIC_GRANTED_KEY]: true }).catch(() => {});
     btn.disabled = false;
   } catch (e: any) {
     setStatusLine(`✗ ${tr('permissionFailed')}: ${e?.message || e}`, 'err');
@@ -51,4 +59,8 @@ btn.onclick = async () => {
   }
 };
 
-applyLang();
+// 二次进入（比如用户上次已授权、后来又撤销）：直接显示当前状态，别让页面看着像"没反应"。
+// 放在 applyLang 之后：tSync 需要 currentLang 已经是存储里的语言（否则英文用户会看到中文）。
+void applyLang().then(() => storage.get(MIC_GRANTED_KEY)).then((r) => {
+  if (r?.[MIC_GRANTED_KEY] === true) { showingGranted = true; setStatusLine(tSync(currentLang, 'permissionGranted'), 'ok'); }
+}).catch(() => {});

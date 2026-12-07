@@ -23,7 +23,7 @@ import { appendHelperErrorHint, HelperSource, isHelperSilentCode, loadHelperSess
 import { createLogBuffer } from '../logbus';
 import { apiSettingsFromPrefs } from '../translate-api';
 import type { TranslateApiSettings } from '../translate-api';
-import { emitToPanel, onHostMessage, resolveUrl, storage } from '../platform';
+import { emitToPanel, loadTranslateApiKey, onHostMessage, resolveUrl, storage } from '../platform';
 import { tSync } from '../i18n';
 import { appendTranscript, attachTranscriptTranslation } from '../transcript-store';
 import { sendToPeer } from './channel';
@@ -444,9 +444,17 @@ async function readSessionConfig(): Promise<{
     translationEnabled: prefs.translationEnabled === true,
     translationDirection: tdir === 'zh-en' || tdir === 'en-zh' ? tdir : 'auto',
     translationTiming: prefs.translationTiming === 'final' ? 'final' : 'stream',
-    // 翻译来源 + OpenAI 兼容 API 配置（与扩展 background 用同一份解析）
-    translationApi: apiSettingsFromPrefs(prefs),
+    // 翻译来源 + OpenAI 兼容 API 配置（与扩展 background 用同一份解析）。
+    // 台账 S2：Key 已从 tmspeech_prefs 迁到独立存储键，apiSettingsFromPrefs 只认旧位置，
+    // 这里补一次（loadTranslateApiKey 自带"旧位置 → 新键"的幂等迁移）。
+    translationApi: await withStoredApiKey(apiSettingsFromPrefs(prefs), prefs),
   };
+}
+
+/** 把独立存储的 API Key 合并进配置对象（新键为空时保留 apiSettingsFromPrefs 的结果）。 */
+async function withStoredApiKey(api: TranslateApiSettings, prefs: Record<string, any>): Promise<TranslateApiSettings> {
+  const key = await loadTranslateApiKey(prefs);
+  return key ? { ...api, key } : api;
 }
 
 // —— 面板 → 宿主 的消息路由 ——
@@ -503,11 +511,13 @@ export function installWebHost() {
       case 'SET_FONT_SIZE':
       case 'SET_PREV_OPTS':
       case 'RESET_OVERLAY_POSITION':
+        sendToPeer(msg);
+        return true;
+
       case 'SET_PUNCT':
-        sendToPeer(msg.type === 'SET_PUNCT'
-          ? { type: 'SET_PUNCT', enabled: msg.enabled }
-          : msg);
-        if (msg.type === 'SET_PUNCT') engine?.setPunctuation(msg.enabled !== false);
+        // 只交给识别引擎（台账 C2）：字幕浮窗/叠层没有 SET_PUNCT 分支，以前顺手
+        // sendToPeer 过去无人处理，纯属空转（还把一条死消息留在协议里）。
+        engine?.setPunctuation(msg.enabled !== false);
         return true;
 
       case 'SET_ENDPOINT':
@@ -533,7 +543,9 @@ export function installWebHost() {
             eng.setTranslateApiSettings(msg.api);
           } else {
             const r = await storage.get('tmspeech_prefs');
-            eng.setTranslateApiSettings(apiSettingsFromPrefs((r['tmspeech_prefs'] as any) || {}));
+            const prefs = (r['tmspeech_prefs'] as any) || {};
+            // 台账 S2：Key 在独立键里（见 readSessionConfig 的同款注释）
+            eng.setTranslateApiSettings(await withStoredApiKey(apiSettingsFromPrefs(prefs), prefs));
           }
           return eng.testTranslate(String(msg.text ?? ''), msg.direction || 'auto');
         })();
@@ -556,13 +568,6 @@ export function installWebHost() {
           msg.timing === 'final' ? 'final' : 'stream',
           msg.api,                       // 翻译来源 + OpenAI 兼容 API 配置
         );
-        return true;
-
-      case 'OPEN_FLOATING':
-      case 'CLOSE_FLOATING':
-        // 这两个在扩展里由 background 管窗口；Web 版的字幕浮窗由面板自己 window.open。
-        // 不空转：折到同一个"字幕可见性"语义上，面板刷新后靠它把窗口拉回正确状态。
-        lifeHooks.onSubtitlesVisibility?.(msg.type === 'OPEN_FLOATING');
         return true;
     }
     return undefined;
@@ -605,7 +610,7 @@ export function handleFromSubtitle(msg: any) {
     emitToPanel({ type: 'LOCK_CHANGED', locked });
     return;
   }
-  if (msg?.type === 'STOP_RECOGNITION' || msg?.type === '__subtitle_stop') {
+  if (msg?.type === 'STOP_RECOGNITION') {
     // 浮窗工具条的「停止」按钮、以及浮窗关掉画中画窗口时的收尾，都走这里。
     // 坑：这条消息名与面板发出的同名，但**来源是浮窗**——早先只处理了锁定回传，
     // 浮窗里点停止毫无反应（用户会以为按钮坏了）。
@@ -677,7 +682,16 @@ export function isSubtitleWindowUsable(): boolean {
 export async function primeSubtitlePrefs(): Promise<void> {
   const r = await storage.get(['tmspeech_prefs', LOCK_KEY, 'tmspeech_lang']);
   const prefs = (r['tmspeech_prefs'] as any) || {};
-  sendToPeer({ type: 'PREFS_PATCH', ...prefs });
+  // 只推显示端真正用得上的字段（台账 C6）：整包展开会把 translateApiKey / translateApiHeaders
+  // 这类敏感配置一起送进浮窗窗口的 JS 上下文，而浮窗完全不需要它们。
+  // 字段清单对齐 overlay.ts 的 PREFS_PATCH 分支与显示端偏好（fontSize/showPrev/prevOpacity
+  // 由 SET_FONT_SIZE / SET_PREV_OPTS 负责，这里带上无害，保持一次握手把显示设置补全）。
+  const displayPrefs: Record<string, any> = {};
+  for (const k of ['fontSize', 'showPrev', 'prevOpacity',
+                   'lookbackEnabled', 'latencyIndicatorEnabled', 'overlayBgMode']) {
+    if (prefs[k] !== undefined) displayPrefs[k] = prefs[k];
+  }
+  sendToPeer({ type: 'PREFS_PATCH', ...displayPrefs });
   locked = r[LOCK_KEY] === true;
   sendToPeer({ type: 'LOCK_TOGGLE', locked });
 }

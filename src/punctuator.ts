@@ -130,11 +130,51 @@ function isExclamation(s: string): boolean {
   return false
 }
 
-function lowercased(text: string): string {
-  return text.replace(/[A-Za-z]+/g, w => {
-    if (w.length <= 2) return w.toLowerCase()
-    if (/^[A-Z]{2,}$/.test(w) && w.length > 3) return w.toLowerCase()
-    return w[0].toUpperCase() + w.slice(1).toLowerCase()
+// —— 句子大小写规范化 ——
+// 旧实现有两类实测错误：① 每个词都首字母大写（ASR 全大写输入下 "AND" 在句中变成 "And"）；
+// ② "长度 ≤2 或全大写长度 >3 就整体小写"，把缩写也写坏（US→us、GPT→Gpt、API→api）。
+// 正确语义是"按句转：句首大写、句中普通词小写，但保留已知缩写/含数字 token"。
+// 缩写白名单：只有**本来就全大写**的 token 才会命中，避免把代词 "us" 误改成 "US"。
+// 为什么还需要它之外的一条"短且无元音"规则：ASR 输出全大写，若把"所有 ≤3 字母的全大写
+// token"都当缩写，THE/AND/DOG 这类普通词就会永远大写（正是要修的"句中误大写"）。
+// 普通英文词几乎都含元音（含 y），真缩写里则大量是纯辅音（TV/PC/ML/XML/SDK/HR）。
+const ACRONYMS = new Set((
+  'US UK AI API CPU GPU GPT LLM TV DNA RNA CEO CTO CFO CMO HTTP HTTPS SQL JSON HTML CSS JS XML ' +
+  'URL URI SDK USB SSD HDD RAM ROM PDF PNG JPEG OS PC UI UX ASR TTS NLP ML VR AR IP DNS CDN ' +
+  'NASA FBI CIA EU UN WHO GDP MVP OK ID AM PM NYC IBM AWS CNN BBC ABC NBC MIT GPS ATM FAQ DIY'
+).split(' '))
+
+/** 该 token 是否处在句首（串首，或前一个非空白字符是句末标点）。 */
+function atSentenceStart(text: string, offset: number): boolean {
+  for (let i = offset - 1; i >= 0; i--) {
+    const c = text[i]
+    if (/\s/.test(c)) continue
+    return /[.!?。！？]/.test(c)
+  }
+  return true
+}
+
+/**
+ * 句内大小写规范化（**单一事实源**）：句首大写、句中普通词小写，但原样保留缩写白名单
+ * （US/API/GPT…）、含数字 token（4G/MP3）与连字符复合词（Wi-Fi）。
+ * 为什么导出：显示层 asr-engine.sentenceCase 必须用同一套规则 —— 它以前自带一份"句中一律
+ * 小写"的实现，会把这里刚保留好的缩写再降级成 Us/api/gpt（F2）。两边共用这一份，别再复制白名单。
+ */
+export function normalizeSentenceCase(text: string): string {
+  return text.replace(/[A-Za-z0-9]+/g, (w: string, offset: number) => {
+    // 含数字的 token（4G/5G/MP3）原样保留：小写成 4g 会被读成乱码
+    if (/\d/.test(w)) return w
+    if (!/[A-Za-z]/.test(w)) return w
+    // 连字符复合词（Wi-Fi、GPT-4）的单词部分同样不该被改大小写
+    if (text[offset - 1] === '-' || text[offset + w.length] === '-') return w
+    if (/^[A-Z]+$/.test(w)) {
+      // 全大写缩写：白名单内原样保留；未登记但 ≤3 字母且不含元音的（GPS/XML/NYC）也保留
+      if (ACRONYMS.has(w)) return w
+      if (w.length <= 3 && !/[AEIOUY]/.test(w)) return w
+    }
+    const lower = w.toLowerCase()
+    // 只有句首大写，句中一律小写（旧实现把每个词都大写，见上方注释）
+    return atSentenceStart(text, offset) ? lower[0].toUpperCase() + lower.slice(1) : lower
   })
 }
 
@@ -178,15 +218,15 @@ export function addPunctuation(text: string): string {
   let r = insertComma(t)
 
   if (isQuestion(r)) {
-    return lowercased(r) + (hasCJK(r) ? '？' : '?')
+    return normalizeSentenceCase(r) + (hasCJK(r) ? '？' : '?')
   }
 
   if (isExclamation(r)) {
-    return lowercased(r) + (hasCJK(r) ? '！' : '!')
+    return normalizeSentenceCase(r) + (hasCJK(r) ? '！' : '!')
   }
 
-  if (hasCJK(r)) return lowercased(r) + '。'
-  if (hasLatin(r)) return lowercased(r) + '.'
+  if (hasCJK(r)) return normalizeSentenceCase(r) + '。'
+  if (hasLatin(r)) return normalizeSentenceCase(r) + '.'
 
-  return lowercased(r) + '。'
+  return normalizeSentenceCase(r) + '。'
 }

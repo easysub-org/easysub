@@ -153,6 +153,9 @@ const strings: Record<string, Record<string, string>> = {
     modelFolderEmpty: '所选文件夹里没有翻译模型（应包含 opus-mt-en-zh / opus-mt-zh-en 目录），请重新选择模型文件夹。',
     modelMissing: '未选择翻译模型',
     tapiStatus: '翻译来源：OpenAI 兼容 API（{m}）',
+    // 台账 S2：Key 单独存（不再混在偏好整包里），所以配一个独立的清除入口
+    tapiClearKey: '清除密钥',
+    tapiKeyCleared: '已清除保存的 API 密钥（正在运行的会话也改为不带密钥，请重新填写后再用云端 API）',
     testTranslate: '测试翻译',
     translateTesting: '正在测试翻译模型（首次需加载模型，约 10-60 秒）...',
     translateTestOk: '翻译测试通过：{t}',
@@ -232,6 +235,9 @@ const strings: Record<string, Record<string, string>> = {
     // 层面中断"两种情况，并给出下一步。
     sourceAudioTrackLost: '系统音频轨已中断（停止共享，或浏览器/音频设备层面的中断——如蓝牙耳机切换播放模式、被共享的标签页被关闭），识别已停止。请重新点「开始」——模型已加载，重开会很快',
     webPanelLost: '与识别面板的连接已断开（面板页被关闭或崩溃），识别已停止',
+    // 浮窗 8s/20s 静默的降级提示用：面板加载大模型时主线程会阻塞十几秒，此时既不置
+    // Stopped 也不覆盖字幕行，文案必须如实说"仍在运行"，不能沿用上面的"识别已停止"。
+    webPanelUnresponsive: '面板暂时无响应，字幕可能延迟；识别仍在运行',
     sourceOutsideTip: '想在浏览器之外的软件上用字幕？试试改一下音频来源',
     // —— 麦克风音源（采集在悬浮字幕窗内，PCM 经 bg 转发给 offscreen）——
     // 无「麦克风设备」选择项：设备由 Chrome 授权弹窗选择并记住，扩展内不重复该 UI
@@ -303,7 +309,9 @@ const strings: Record<string, Record<string, string>> = {
     micErrTitle: '无法使用麦克风',
     micFailFallback: '麦克风采集失败，识别已停止',
     startFailed: '启动失败: {m}',
-    micGrantTip: '若未弹出授权框，请在悬浮字幕窗的地址栏左侧图标里允许麦克风后重试。',
+    micGrantTip: '若未弹出授权框（此前点过「阻止」时不会再弹），点下面的「打开授权页」重新授权后再试。',
+    // 麦克风错误模态里那个"去授权"按钮（台账 S3：permission.html 之前根本没有任何入口）
+    micGrantOpen: '打开授权页',
     floatPin: '置顶显示',
     floatUnpin: '取消置顶',
     floatFontUp: '放大字号',
@@ -320,6 +328,8 @@ const strings: Record<string, Record<string, string>> = {
     webParkRefused: '本次会话已开始，但浏览器不允许网页调整自己的窗口位置/大小（只有脚本打开的窗口可以）。字幕浮窗在屏幕下方，如果它被本页挡住，手动把本页最小化或挪开即可。',
     webPopupBlocked: '字幕浮窗被浏览器拦截了（本页的弹窗被阻止）。识别已开始但没有显示端，请允许本页弹出窗口后重新开始。',
     webSubtitleLost: '字幕浮窗已失去连接（窗口被关闭或被导航到其它页面），识别已停止。点「开始」可重新开始。',
+    // 网页版置顶（画中画）后原窗缩成小壳，里面说明字幕在哪 —— 否则桌面上只剩一块纯黑空窗
+    webPinnedHint: '字幕已置顶显示（画中画窗口）。点画中画里的图钉按钮取消置顶，可把窗口恢复成字幕浮窗。',
     // —— 浏览器兼容性自检（首次启动弹一次，两端共用；检测逻辑在 src/compat.ts）——
     compatTitle: '浏览器兼容性检测',
     compatDetected: '检测到的浏览器：{name}。',
@@ -480,6 +490,8 @@ const strings: Record<string, Record<string, string>> = {
     modelFolderEmpty: 'No translation model found in the selected folder (it should contain opus-mt-en-zh / opus-mt-zh-en). Please pick the model folder again.',
     modelMissing: 'No translation model selected',
     tapiStatus: 'Translation source: OpenAI-compatible API ({m})',
+    tapiClearKey: 'Clear key',
+    tapiKeyCleared: 'The stored API key was cleared (a running session also stops sending it — fill it in again before using a cloud API)',
     testTranslate: 'Test Translation',
     translateTesting: 'Testing translation model (first run loads the model, ~10-60s)...',
     translateTestOk: 'Translation test passed: {t}',
@@ -551,6 +563,9 @@ const strings: Record<string, Record<string, string>> = {
     sourceEnded: 'Audio source ended (sharing stopped / tab closed) — recognition stopped',
     sourceAudioTrackLost: 'The system-audio track was cut off (sharing stopped, or a browser/audio-device interruption such as a Bluetooth headset switching playback mode, or the shared tab being closed) — recognition stopped. Press Start again; the model is already loaded, so restarting is fast.',
     webPanelLost: 'Lost the connection to the recognition panel (the panel page was closed or crashed) — recognition stopped',
+    // Degraded hint for the floating window's silence watchdog: the panel may simply be
+    // blocking its main thread while loading the model, so the copy must not claim a stop.
+    webPanelUnresponsive: 'The panel is not responding; subtitles may be delayed. Recognition is still running.',
     sourceOutsideTip: 'Want subtitles in apps outside the browser? Try switching the audio source.',
     // —— Microphone source (captured in the floating window, PCM relayed via bg to offscreen) ——
     // No "microphone device" picker: Chrome's permission prompt lets the user choose the
@@ -615,7 +630,8 @@ const strings: Record<string, Record<string, string>> = {
     micErrTitle: 'Microphone unavailable',
     micFailFallback: 'Microphone capture failed — recognition stopped',
     startFailed: 'Start failed: {m}',
-    micGrantTip: 'If no prompt appeared, allow the microphone from the icon at the left of the floating window\'s address bar, then retry.',
+    micGrantTip: 'If no prompt appeared (nothing pops up again once you have blocked it), press "Open permission page" below, allow the microphone, then retry.',
+    micGrantOpen: 'Open permission page',
     floatPin: 'Pin on top',
     floatUnpin: 'Unpin',
     floatFontUp: 'Increase font size',
@@ -632,6 +648,9 @@ const strings: Record<string, Record<string, string>> = {
     webParkRefused: 'Recognition started, but the browser does not let a web page move or resize its own window (only script-opened windows can be moved). The subtitle window is at the bottom of the screen — if this page covers it, just minimize or move this page.',
     webPopupBlocked: 'The subtitle window was blocked by the browser (pop-ups are blocked for this page). Recognition started but there is no display surface — allow pop-ups for this page and start again.',
     webSubtitleLost: 'Lost the connection to the subtitle window (it was closed or navigated away) — recognition stopped. Press Start to begin again.',
+    // After pinning (Picture-in-Picture), the original window shrinks to a small shell that says
+    // where the subtitles went — otherwise only a blank black window is left on the desktop.
+    webPinnedHint: 'Subtitles are pinned (Picture-in-Picture window). Click the pin button inside the PiP window to unpin and restore the subtitle window.',
     // —— Browser compatibility check (first launch, both hosts; logic in src/compat.ts) ——
     compatTitle: 'Browser Compatibility Check',
     compatDetected: 'Detected browser: {name}.',

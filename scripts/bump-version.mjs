@@ -114,7 +114,8 @@ function check() {
   const problems = [];
 
   const num = String(manifest.version || '');
-  if (!/^\d+(\.\d+){0,3}$/.test(num)) problems.push(`manifest.json 的 version "${num}" 不是 1~4 段整数`);
+  const numOk = /^\d+(\.\d+){0,3}$/.test(num);
+  if (!numOk) problems.push(`manifest.json 的 version "${num}" 不是 1~4 段整数`);
   else {
     num.split('.').forEach((p) => {
       if (p.length > 1 && p[0] === '0') problems.push(`manifest.json 的 version "${num}" 段 "${p}" 有前导零`);
@@ -131,8 +132,23 @@ function check() {
       if (want !== num) problems.push(`version_name "${vn}" 与 manifest.version "${num}" 不是同一次发版`);
     }
   }
-  if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(String(pkg.version || ''))) {
-    problems.push(`package.json 的 version "${pkg.version}" 不是合法 semver`);
+  const pkgVer = String(pkg.version || '');
+  const pkgOk = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(pkgVer);
+  if (!pkgOk) {
+    problems.push(`package.json 的 version "${pkgVer}" 不是合法 semver`);
+  }
+  // 交叉校验（防手改漂移）：两份文件必须是**同一次发版**。浏览器写法 → package 写法只有两种：
+  //   3 段及以下 x.y.z（缺段补零）→ x.y.z ；4 段 x.y.z.n（beta 序号）→ x.y.z-beta.n
+  // 各查各的格式抓不到"manifest 改成 1.8.0.2、package 还停在 1.8.0-beta.1"这类漂移。
+  if (numOk && pkgOk) {
+    const seg = num.split('.');
+    const wantPkg = seg.length === 4
+      ? `${seg.slice(0, 3).join('.')}-beta.${seg[3]}`
+      : [seg[0], seg[1] ?? '0', seg[2] ?? '0'].join('.');
+    if (pkgVer !== wantPkg) {
+      problems.push(`package.json 与 manifest.json 不是同一次发版：version "${pkgVer}" ↔ ` +
+        `manifest.version "${num}"（按当前写法 package.json 应为 "${wantPkg}"）`);
+    }
   }
 
   if (problems.length) {

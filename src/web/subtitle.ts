@@ -14,6 +14,34 @@ import { initChannel, sendToPeer, setPeerLostHandler, setChannelPairId, PAIR_PAR
 // 都挂在同一个 BroadcastChannel 上，只靠 from 角色过滤挡不住串台。
 setChannelPairId(new URLSearchParams(location.search).get(PAIR_PARAM) || '');
 
+// —— 置顶后原窗的收尾（台账 U2）——
+// 置顶时 pipRoot 被搬进画中画文档，本窗只剩深色 body 背景。这里记下置顶前的窗口尺寸，
+// 把本窗缩成小壳并显示一行"字幕在画中画里"的说明；取消置顶/画中画被关掉时恢复尺寸、撤说明。
+const PINNED_HOST_WIDTH = 320;
+const PINNED_HOST_HEIGHT = 120;
+let hostSizeBeforePin: { w: number; h: number } | null = null;
+
+function showPinnedHint() {
+  if (document.getElementById('pipHostHint')) return;
+  const el = document.createElement('div');
+  el.id = 'pipHostHint';
+  el.className = 'pip-host-hint';
+  document.body.appendChild(el);
+  void getLang().then((lang) => {
+    // 取语言期间可能已经取消置顶并移除了节点
+    if (el.isConnected) el.textContent = tSync(lang, 'webPinnedHint');
+  });
+}
+
+function restorePinnedHost() {
+  document.getElementById('pipHostHint')?.remove();
+  const prev = hostSizeBeforePin;
+  hostSizeBeforePin = null;
+  if (!prev) return;
+  // 同 onPinned：resizeTo 可能被浏览器忽略，失败静默（窗口停在原样即可）
+  try { window.resizeTo(prev.w, prev.h); } catch { /* 不允许调整尺寸 */ }
+}
+
 const shell = new SubtitleShell({
   storageKey: 'tmspeech_overlay_web_floating',
   onStop: () => {
@@ -27,14 +55,33 @@ const shell = new SubtitleShell({
   onPipClosed: () => {
     // 用户直接关掉画中画窗口：与扩展语义一致——浮窗是唯一显示端，关闭即停识别，
     // 否则识别继续跑却看不到任何字幕（用户会以为卡死）。
+    // 同时把本窗从"置顶小壳"恢复成正常尺寸（pipRoot 已随 onPipHide 搬回本窗）。
+    restorePinnedHost();
     sendToPeer({ type: 'STOP_RECOGNITION' });
   },
   // 取消置顶（画中画搬回本窗口）后把本窗口提到前台。扩展侧对应动作是
   // chrome.windows.update({state:'normal', focused:true}) 把悬浮窗拉回来；
   // 网页版没有那个能力，能做的是让本窗获得焦点（否则它仍被压在别的窗口后面，
-  // 用户会以为"取消置顶后字幕不见了"）。
+  // 用户会以为"取消置顶后字幕不见了"）。同时撤销置顶时的小窗与说明。
   onRestoreHostWindow: () => {
+    restorePinnedHost();
     try { window.focus(); } catch { /* 浏览器拒绝了聚焦（无用户手势等）：只是少了一次置前 */ }
+  },
+  // 置顶成功后把本窗缩成小壳（台账 U2）：pipRoot 已被搬进画中画文档，本窗只剩
+  // subtitle-shell.css 的深色 body 背景 —— 不处理就是桌面上多一块纯黑空窗。
+  // 注意：只能缩小/加说明，**不能关窗**——画中画窗口不能比 opener 活得更久。
+  onPinned: () => {
+    if (!hostSizeBeforePin) {
+      hostSizeBeforePin = { w: window.outerWidth || 0, h: window.outerHeight || 0 };
+    }
+    // resizeTo 只对脚本打开的窗口生效（本窗是 window.open 出来的，通常可用）；
+    // 被浏览器忽略/拒绝时静默——绝不能因此影响已经成功的置顶。
+    try {
+      if (hostSizeBeforePin.w > 0 && hostSizeBeforePin.h > 0) {
+        window.resizeTo(Math.min(PINNED_HOST_WIDTH, hostSizeBeforePin.w), Math.min(PINNED_HOST_HEIGHT, hostSizeBeforePin.h));
+      }
+    } catch { /* 不允许调整尺寸：保持原样，只是多一块深色背景 */ }
+    showPinnedHint();
   },
   // 注：这里**不要**挂 onTeardown 去发 __subtitle_closed。
   // 那条消息必须"一次关闭只发一条"（host 侧靠它区分"用户关窗"与"面板主动关窗"），
@@ -87,14 +134,18 @@ initChannel('subtitle', (msg) => {
   shell.handle(msg);
 });
 
-// 面板失联看门狗：面板页崩溃/被强杀时 beforeunload 跑不到，__panel_unload 永远不来，
-// 浮窗会一直停在"运行中"（字幕不会再来、停止按钮却可点）。通道侧判定连续静默后回调这里，
-// 把显示端收敛成已停止并在字幕行上说明原因——不假装还在识别。
+// 面板失联看门狗：面板页崩溃/被强杀时 beforeunload 跑不到，__panel_unload 永远不来。
+// 台账 W4：但"静默"不等于"面板已死"——面板加载大模型/首次编译 wasm 时主线程会连续阻塞
+// 十几秒，心跳 ack 全被卡住（旧的 8 秒判定会在这里误报）。因此失联只做**降级提示**：
+//   · 不把状态置 Stopped（否则停止按钮被禁用，明明还在跑的会话看起来结束了）；
+//   · 不覆盖主字幕行（误报时会把用户正在读的字幕擦成"识别已停止"）；
+//   · 只挂一条常驻提示（点一下可关；真实字幕再次到达时 overlay 也会自动清掉它）。
+// 真正的"面板已经没了"由面板侧自己的生命周期收尾，不在这里替它下结论。
 setPeerLostHandler(() => {
   void getLang().then((lang) => {
-    shell.handle({ type: 'STATUS_TEXT', key: '' });
-    shell.handle({ type: 'STATUS_CHANGED', status: 'Stopped' });
-    shell.handle({ type: 'TEXT_CHANGED', text: tSync(lang, 'webPanelLost') });
+    // 文案必须与"只降级、不断言停止"的语义一致（N2）：webPanelLost 写的是"识别已停止"，
+    // 那属于"确定面板没了"的场景；这里的静默可能只是模型加载阻塞主线程。
+    shell.handle({ type: 'NOTICE', level: 'info', message: tSync(lang, 'webPanelUnresponsive') });
   });
 });
 

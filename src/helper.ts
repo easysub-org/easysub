@@ -24,7 +24,7 @@
 //   ④ **助手窗口有总开关（默认暂停）**：暂停时不打开采集设备、只推全零帧保持流不断；
 //      页面会收到 error{code:'paused'} —— 降级成 HELPER_SILENT 日志，提示用户点窗口里的
 //      「启动」即可（server 会直接向已连客户端广播，无需重试），别当成故障。
-import { storage } from './platform';
+import { IS_EXTENSION, storage } from './platform';
 // 坑：i18n 的 getLang() 是异步的，而 WS 的错误回调是同步路径——所以语言由宿主显式传进来
 // （面板有 currentLang，offscreen 有 INIT 带来的 lang），这里绝不自己去 await。
 import { tSync } from './i18n';
@@ -120,7 +120,22 @@ export function isHelperSilentCode(code?: string): boolean {
   return !!code && HELPER_SILENT_CODES.indexOf(code) >= 0;
 }
 
-// 令牌放 query：WS 与 fetch 都能用同一种方式带（助手同时支持 X-Easysub-Token 头）
+/**
+ * 探测/配对请求带令牌用的请求头（台账 S1）。
+ *
+ * 为什么不再优先用 `?token=`：URL 会进助手服务端的访问日志、代理/杀软日志，以及用户为报
+ * issue 导出的 HAR / DevTools 截图 —— 而设备令牌能直接换本机音频流。
+ * **服务端需同步支持**：`/api/pair/info` 要读这个头（与 `?token=` 同义），并在响应里回显
+ * 一个"我读到令牌了"的标记（`tokenSource: 'header'` 或 `tokenChecked: true`）；
+ * 旧助手没有这些字段，客户端据此退回 query（见 probePort，兼容期保留）。
+ *
+ * 注意 WS 握手仍只能把令牌放 URL（浏览器的 WebSocket API 不支持自定义头）——
+ * 见 helperWsUrl。要彻底消除 URL 里的令牌，助手侧需要接受 `Sec-WebSocket-Protocol`
+ * 或首帧鉴权。
+ */
+const TOKEN_HEADER = 'X-EasySub-Token';
+
+// 令牌走 query：WS 握手无法带自定义头（浏览器 WebSocket API 限制），所以这条必须保留。
 export function helperWsUrl(port: number, token: string): string {
   return `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`;
 }
@@ -156,22 +171,33 @@ async function storedPort(): Promise<number | undefined> {
 }
 
 /**
- * 探测本机助手。**并行**打候选端口、取最先成功的一个——
- * 串行 21 个端口在"没有助手"时要等十几秒，面板初始化不能这么慢。
+ * 响应是否证明"这次请求带的令牌被助手读到了"（= 服务端认这个通道）。
  *
- * `full=false`（默认）只探"记住的端口 + 8790/8791/8792"：面板一打开就扫 21 个端口，
- * 助手刚好没开时会在控制台刷一片 ERR_CONNECTION_REFUSED（用户实测吐槽过）。
- * 用户主动选「桌面助手」或点「开始」时用 `full=true`，这时才值得为端口漂移找一遍。
+ * 契约（**服务端需实现**）：读到 `X-EasySub-Token` 时回显 `tokenSource: 'header'`
+ * 或 `tokenChecked: true`；令牌无效时 `paired` 仍是 false，但上面两个字段照样回显
+ *（否则客户端无法区分"头没被支持"与"令牌过期"，会白跑一次 query 降级）。
+ * 旧助手（只认 `?token=`）不会有这些字段 → 返回 false → 走下方降级。
  */
+function tokenSeenByServer(d: any): boolean {
+  if (!d || d.__status) return false;
+  return d.tokenChecked === true || d.tokenSource === 'header' || d.paired === true;
+}
+
 /**
  * 探测**单个**端口，分两步：
  *   ① 不带令牌问一次，确认"这确实是助手"（`/api/pair/info` 本就不需要鉴权）；
- *   ② 确认之后**才**带 `?token=` 复探，拿这个浏览器是否配过的准确答案。
+ *   ② 确认之后**才**带令牌复探，拿这个浏览器是否配过的准确答案。
  *
  * 为什么要分两步：探测会扫最多 21 个端口，若一上来就带令牌，本机任意占用这些端口的进程
  * 都能拿到"可以换本机音频流"的令牌 —— 暴露面从 1 个端口扩到 21 个。
- * 令牌走 query 而非 `X-Easysub-Token` 头：query 是"简单请求"不触发 CORS 预检，
- * 而助手的 /api/pair/info 没有预检处理（自定义头会被浏览器直接拦掉）。
+ *
+ * 令牌怎么带（台账 S1）：**优先请求头**，尽量不让它出现在 URL 里（URL 会进服务端访问日志
+ * /HAR/截图）。但要按宿主区分：
+ *   · 扩展页有 host_permissions，请求不受 CORS 约束、也不会触发预检 → 直接用头；
+ *   · 网页版必须继续用 `?token=`：自定义头会让浏览器先发 OPTIONS 预检，而助手的
+ *     `/api/pair/info` 目前没有预检处理，加了头反而会让"探测不到助手"。
+ * 旧助手只认 query → 头没被认时**降级一次**（与改造前行为一致，只是多一个请求，
+ * 且只在"这个端口真的是助手"时才会发生）。
  */
 async function probePort(port: number, token?: string): Promise<HelperInfo | null> {
   const url = `${helperBaseUrl(port)}/api/pair/info`;
@@ -181,11 +207,24 @@ async function probePort(port: number, token?: string): Promise<HelperInfo | nul
   let data = first;
   let tokenChecked = false;
   if (token) {
-    const withToken = await fetchJson(`${url}?token=${encodeURIComponent(token)}`, undefined,
-      PROBE_TIMEOUT_MS).catch(() => null);
-    if (withToken && !withToken.__status) {
-      data = withToken;
-      tokenChecked = true;              // 只有真的问出来了才敢说"助手答了"
+    if (IS_EXTENSION) {
+      // ① 请求头（新助手）：令牌不再出现在 URL 里
+      const viaHeader = await fetchJson(url, { headers: { [TOKEN_HEADER]: token } },
+        PROBE_TIMEOUT_MS).catch(() => null);
+      if (tokenSeenByServer(viaHeader)) {
+        data = viaHeader;
+        tokenChecked = true;            // 只有真的问出来了才敢说"助手答了"
+      }
+    }
+    if (!tokenChecked) {
+      // ② 降级：旧助手只认 query；网页版也只能走这条（CORS 预检限制，见上方注释）。
+      //    头已经成功过就绝不重复发 —— 避免每次探测都多一个请求。
+      const viaQuery = await fetchJson(`${url}?token=${encodeURIComponent(token)}`, undefined,
+        PROBE_TIMEOUT_MS).catch(() => null);
+      if (viaQuery && !viaQuery.__status) {
+        data = viaQuery;
+        tokenChecked = true;
+      }
     }
   }
   return {
@@ -201,6 +240,14 @@ async function probePort(port: number, token?: string): Promise<HelperInfo | nul
   };
 }
 
+/**
+ * 探测本机助手。**并行**打候选端口、取最先成功的一个——
+ * 串行 21 个端口在"没有助手"时要等十几秒，面板初始化不能这么慢。
+ *
+ * `full=false`（默认）只探"记住的端口 + 8790/8791/8792"：面板一打开就扫 21 个端口，
+ * 助手刚好没开时会在控制台刷一片 ERR_CONNECTION_REFUSED（用户实测吐槽过）。
+ * 用户主动选「桌面助手」或点「开始」时用 `full=true`，这时才值得为端口漂移找一遍。
+ */
 export async function probeHelper(
   opts: { full?: boolean; token?: string; ports?: number[] } = {},
 ): Promise<HelperInfo | null> {
@@ -281,7 +328,13 @@ export async function loadHelperSession(): Promise<HelperSession | null> {
 }
 
 export async function saveHelperSession(session: HelperSession): Promise<void> {
-  await storage.set({ [SESSION_KEY]: session });
+  try {
+    await storage.set({ [SESSION_KEY]: session });
+  } catch {
+    // 台账 W3：storage.set 现在会 reject（Web 配额满/隐私模式）。配对流程的两个调用点
+    // 都没有接住它 —— 一处会让"配对成功后的关框/日志/续跑"整段中断，另一处是 fire-and-forget
+    // 产生未处理 rejection。写失败只影响"下次记住这段会话"，本次内存里的 helperSession 仍可用。
+  }
 }
 
 export async function clearHelperSession(): Promise<void> {

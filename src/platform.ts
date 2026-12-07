@@ -56,7 +56,12 @@ export const storage = {
     if (IS_EXTENSION) return chrome.storage.local.set(items);
     try {
       for (const k of Object.keys(items)) localStorage.setItem(LS_PREFIX + k, JSON.stringify(items[k]));
-    } catch { /* 配额满/隐私模式：静默降级，与扩展侧写失败同样宽松 */ }
+    } catch (e) {
+      // 坑：写失败**不能**静默吞掉。transcript-store 依赖这个 Promise reject 才会走 onError
+      //（"至少留一条日志"）——配额满/隐私模式下以前表现为"写入成功但下次打开全没了"。
+      // 读/删仍保持宽松语义（读不到不是故障），只有写收紧。
+      return Promise.reject(e);
+    }
     return Promise.resolve();
   },
   remove(keys: string | string[]): Promise<void> {
@@ -68,18 +73,90 @@ export const storage = {
   },
 };
 
+// ============ ①b 凭据/标记类键（与"普通偏好"分开存）============
+/**
+ * 翻译 API Key 的**独立**存储键（台账 S2）。
+ *
+ * 为什么不放在 `tmspeech_prefs` 里：Key 是凭据，而 `tmspeech_prefs` 是"普通偏好整包"——
+ * 混在一起意味着任何把偏好整包读/导出/打点的代码都会顺手带走它（`web/host.ts` 的
+ * `primeSubtitlePrefs` 就曾经把整包推给字幕浮窗，见那里的白名单注释）。
+ *
+ * **残余风险（本轮不修，别当已解决）**：Web 版仍只能用 `localStorage`，同源任意脚本
+ * 依旧读得到这个键；彻底解决要么"不持久化（每次重填）"，要么服务端代理转发 —— 两者都会
+ * 改变产品交互，不在本轮范围。这里只是把它从"偏好整包"里摘出来、可单独清除。
+ */
+export const API_KEY_STORE = 'tmspeech_api_key';
+
+/**
+ * 读翻译 API Key。新键为准；旧位置（`tmspeech_prefs.translateApiKey`）**只当迁移来源**：
+ * 新键为空而旧位置有值 → 幂等写回新键（重复调用结果相同），调用方随后按宿主清理旧字段
+ *（扩展版暂不清理，原因见 `panel.ts` 的 `saveTranslateApiSettings`）。
+ */
+export async function loadTranslateApiKey(legacyPrefs?: Record<string, any> | null): Promise<string> {
+  let fresh = '';
+  try {
+    const r = await storage.get(API_KEY_STORE);
+    fresh = typeof r?.[API_KEY_STORE] === 'string' ? String(r[API_KEY_STORE]) : '';
+  } catch { /* 读不到就当没有：与其它偏好的宽松读语义一致 */ }
+  if (fresh) return fresh;
+  const legacy = legacyPrefs && typeof legacyPrefs.translateApiKey === 'string'
+    ? String(legacyPrefs.translateApiKey) : '';
+  if (!legacy) return '';
+  try { await storage.set({ [API_KEY_STORE]: legacy }); } catch { /* 存不下：本次仍用旧值 */ }
+  return legacy;
+}
+
+/** 写/清翻译 API Key（空串 = 删除该键）。写失败静默降级，与其它偏好写一致。 */
+export async function saveTranslateApiKey(key: string): Promise<void> {
+  const v = String(key ?? '');
+  try {
+    if (v) await storage.set({ [API_KEY_STORE]: v });
+    else await storage.remove(API_KEY_STORE);
+  } catch { /* 配额满/隐私模式 */ }
+}
+
+/**
+ * `permission.html` 授权成功后置位的标记（台账 S3）。放在平台层是为了让"写入方"
+ *（permission.ts）与"读取方"（panel.ts）用同一个字符串，避免两边各写一份再漂移。
+ */
+export const MIC_GRANTED_KEY = 'micGranted';
+
 // ============ ② resolveUrl ============
 // 扩展：包内资源必须走 chrome.runtime.getURL（否则被页面 CSP / 相对路径规则拦下）。
 // Web：解析成**绝对 URL**。为什么不直接返回相对路径：这个值还会传进 Web Worker
 // （翻译 worker 的 wasmPaths）与 AudioWorklet，而 worker 里没有 document、
 // 相对路径的基准会变成 worker 脚本自身；给绝对 URL 就没有歧义。
 // 以 document.baseURI 为基准解析，因此部署在 GitHub Pages 子目录（/easysub/）也对。
+// 台账 W2：页面 URL 可能**没有尾斜杠**（静态托管把 /easysub 直接当目录服务）：
+// new URL('wasm/', 'https://u.github.io/easysub') → https://u.github.io/wasm/
+// —— 整页资源都被解析到父目录，wasm/模型/worker 全 404。下面先修正基准。
 export function resolveUrl(path: string): string {
   if (IS_EXTENSION) return chrome.runtime.getURL(path);
   try {
-    return new URL(path, document.baseURI).href;
+    return new URL(path, resolveBase(location.pathname, document.baseURI)).href;
   } catch {
     return path;
+  }
+}
+
+/** 纯逻辑（便于单测）：把文档 URL 修正成可作相对路径基准的形式。
+ *  - pathname 已以 '/' 结尾（根路径或目录）：baseURI 本身就对，不重复补；
+ *  - pathname 末段含扩展名（index.html / app.js）：说明这是文件，baseURI 本身就对；
+ *  - 其余（如 GitHub Pages 的 /easysub，无扩展名、无尾斜杠）：视作目录，补一个 '/'。
+ *  补斜杠走 URL 对象而不是字符串拼接：baseURI 带 ?query/#hash 时，字符串末尾追加会补到
+ *  查询串后面（.../easysub?x/ 仍然解析到父目录）。
+ */
+export function resolveBase(pathname: string, baseURI: string): string {
+  const p = pathname || '/';
+  if (/\/$/.test(p) || /\.[A-Za-z0-9]+$/.test(p)) return baseURI;
+  try {
+    const u = new URL(baseURI);
+    if (!u.pathname.endsWith('/')) u.pathname += '/';
+    u.search = '';
+    u.hash = '';
+    return u.href;
+  } catch {
+    return baseURI + '/';
   }
 }
 

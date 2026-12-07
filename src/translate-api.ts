@@ -236,10 +236,35 @@ export interface ApiRequest {
   ignored: string[];
 }
 
+// ================= token 预算（A1：译文被静默截断） =================
+// 为什么必须按输入长度算：以前这里固定 128，长句的译文撞到 max_tokens 就**从中间断掉**，
+// 而我们只取 content、不看 finish_reason —— 截断的半句被当成成功交付并落库。
+// max_tokens 只是上限，估算偏松没有副作用（模型说完就停），给小了才会真截断。
+/** 预算下限：任何一句话至少给这么多（短句/测试用，避免模型连开场白都写不下）。 */
+export const TRANSLATE_TOKENS_FLOOR = 128;
+/** 预算上限：单次翻译的合理天花板（再长的输入按 backlog/分句处理，不该无限放大）。 */
+export const TRANSLATE_TOKENS_CAP = 512;
+
+//: 汉字逐字计数用（与 isCJK 同口径，但需要 g 才能全部数到）。
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
+
+/**
+ * 按输入长度估一次输出预算：中文约 2.5 token/汉字，英文按词数（译成中文时最占 token）。
+ * 调用方（引擎 pumpTranslate / worker 兜底）都不应再直接用 128。
+ */
+export function translateTokenBudget(text: string): number {
+  const s = String(text ?? '');
+  const cjk = (s.match(CJK_CHAR_RE) || []).length;
+  // 非中文部分按词估：一个英文词译成中文约 1.5 个汉字（≈3.8 token），取 5 覆盖最坏情况。
+  const words = s.replace(CJK_CHAR_RE, ' ').split(/\s+/).filter(Boolean).length;
+  const est = Math.ceil(cjk * 2.5 + words * 5);
+  return Math.max(TRANSLATE_TOKENS_FLOOR, Math.min(TRANSLATE_TOKENS_CAP, est));
+}
+
 /** 组装一次请求：默认值 → 用户附加字段覆盖 → 核心字段（messages/stream）固定。 */
 export function buildApiRequest(cfg: ApiConfig, text: string,
                                 direction: 'auto' | 'zh-en' | 'en-zh',
-                                maxTokens = 128): ApiRequest {
+                                maxTokens = translateTokenBudget(text)): ApiRequest {
   const url = normalizeChatUrl(cfg.base);
   const model = String(cfg.model || '').trim();
   if (!model) throw new Error('模型名为空');
@@ -273,7 +298,8 @@ export function buildApiRequest(cfg: ApiConfig, text: string,
   const body: Record<string, any> = {
     model,
     temperature: 0,
-    max_tokens: Math.max(1, Number(maxTokens) || 128),
+    // 非法值（0/NaN）回落到按输入长度算的预算，而不是写死 128（见 translateTokenBudget）
+    max_tokens: Math.max(1, Math.floor(Number(maxTokens)) || translateTokenBudget(text)),
     // 推理控制：**空就不注入**（不认识该字段的服务会 400）；填了才注入。
     // 放在附加字段之前 = 它只是"默认值"，用户仍可在附加字段里写 reasoning_effort 覆盖它，
     // 与"附加字段覆盖默认值"的整体语义保持一致。
@@ -334,6 +360,26 @@ export function extractTranslation(payload: any): string | null {
   if (typeof content !== 'string') return null;
   const text = content.trim();
   return text || null;
+}
+
+/**
+ * 这次响应是不是因为「撞到 token 上限」被截断的。
+ * 为什么必须判：截断出来的 content 是**看起来正常**的半句译文（没有报错、格式也对），
+ * 不判就会被当成功交付并落库 —— 用户只看到"译文少了后半句"，重跑同样复现。
+ * 各家字段名/取值不一样，这里把常见变体都认上：OpenAI `choices[0].finish_reason: "length"`、
+ * Anthropic `stop_reason: "max_tokens"`、Ollama `done_reason: "length"`、
+ * Gemini `candidates[0].finishReason: "MAX_TOKENS"`。
+ * 判定为真时调用方应当**抛错**（走既有退避重试），绝不能当成功返回。
+ */
+export function isTruncatedByLength(payload: any): boolean {
+  const choice = payload?.choices?.[0];
+  const raw = choice?.finish_reason ?? choice?.finishReason ?? choice?.stop_reason
+    ?? payload?.stop_reason ?? payload?.finish_reason ?? payload?.done_reason
+    ?? payload?.candidates?.[0]?.finishReason ?? payload?.candidates?.[0]?.finish_reason;
+  if (typeof raw !== 'string') return false;
+  // 大小写/下划线/空格各种写法归一（max_tokens / max-tokens / MAX_TOKENS 都算）
+  const norm = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  return norm === 'length' || norm === 'maxtokens' || norm === 'maxoutputtokens' || norm === 'tokenlimit';
 }
 
 /** 把 HTTP/网络失败整理成人看得懂的一句话（含常见原因与本地服务提示）。 */

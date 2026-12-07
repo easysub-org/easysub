@@ -3,10 +3,19 @@
 // 为什么值得测：`resample` 是所有非 16 kHz 音源（标签页 44.1/48 kHz、麦克风、助手）进识别引擎前
 // 的**唯一**通道，出错的后果不是抛异常，而是"字幕慢慢变差"这种最难归因的故障。
 // 它此前一次都没被测过（台账 M-6 点名）。
+import './ts-resolve-hooks.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { resample } from '../src/audio-processor.ts';
+
+// Q1：重采样纯函数本身没测到**生产侧**的判定 —— "传进来的 rate 从哪来、缺省是多少"。
+// feedMicChunk 里那句 `const sr = sampleRate || 16000` 决定了要不要重采样：48k 的块如果漏带
+// sampleRate，会被当成 16k **原样喂进识别器**（3 倍速/乱码，且不报错）。判定已抽成
+// asr-engine 的纯函数 pickInputRate，这里直接钉住它。
+// 坑：必须动态 import —— 静态 import 会先完成整张模块图链接，那时 ts-resolve-hooks 还没注册
+//（asr-engine 内部的 `from './pipeline'` 是无扩展名相对路径）。
+const { pickInputRate } = await import('../src/asr-engine.ts');
 
 const HZ48 = 48000;
 const HZ441 = 44100;
@@ -94,4 +103,24 @@ test('不同源采样率不会串用彼此的滤波器（缓存键必须区分�
 test('空输入不炸', () => {
   const out = resample(new Float32Array(0), HZ48, HZ16);
   assert.equal(out.length, 0);
+});
+
+// ================= Q1：生产侧采样率判定（feedMicChunk 用同一个函数） =================
+test('pickInputRate：48k/44.1k 透传、缺省/0/NaN → 16k（漏带 rate 不会被当 16k）', () => {
+  assert.equal(pickInputRate(HZ48), HZ48);
+  assert.equal(pickInputRate(HZ441), HZ441);
+  assert.equal(pickInputRate(undefined), HZ16, '缺省必须是 16k');
+  assert.equal(pickInputRate(0), HZ16, '0 必须按缺省处理，否则比率会是非法值');
+  assert.equal(pickInputRate(Number.NaN), HZ16);
+  assert.equal(pickInputRate(undefined, 48000), 48000, 'fallback 可被调用方指定');
+});
+
+test('pickInputRate → resample 的端到端长度（48k×960 → 320；16k 原样透传）', () => {
+  // 48 kHz 的 20ms 块（960 样本）→ 16 kHz 应得 320 样本
+  assert.equal(resample(constant(960), pickInputRate(HZ48), HZ16).length, 320);
+  // 44.1 kHz 的 20ms 块 → 16 kHz：floor(960 / (44100/16000)) = 348
+  assert.equal(resample(constant(960), pickInputRate(HZ441), HZ16).length, 348);
+  // 没带 rate 的块走 16k 分支：resample 同采样率直接原样返回（长度不变 = "透传"）
+  const buf16 = constant(960);
+  assert.equal(resample(buf16, pickInputRate(undefined), HZ16), buf16);
 });

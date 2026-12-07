@@ -7,7 +7,8 @@
 import { pipeline, env } from '@huggingface/transformers';
 import { getModelFile, listModelKeys } from './model-db';
 import {
-  API_TIMEOUT_MS, DEFAULT_API_BASE, buildApiRequest, describeApiError, extractTranslation, type ApiConfig,
+  API_TIMEOUT_MS, DEFAULT_API_BASE, buildApiRequest, describeApiError, extractTranslation,
+  isTruncatedByLength, translateTokenBudget, type ApiConfig,
 } from './translate-api';
 
 type Pipe = any;
@@ -106,35 +107,66 @@ function setup() {
 // （反复读 50-100MB + wasm 会话初始化，重 CPU），用户配错模型时直接拖垮电脑。
 type LoadResult = { pipe?: Pipe; missing?: boolean; error?: string };
 const loadCache: Record<string, LoadResult> = {};
+/**
+ * in-flight 的加载（A2）。为什么必须单独记：`loadCache` 只在 `await pipeline()` **成功之后**
+ * 才写入，而单条任务的 `Promise.race` 超时只是"不再等"、并不会终止那次加载 ——
+ * 引擎按退避重投后会再次进入 getPipeline → 又起一个 216MB 的 pipeline（内存翻倍，
+ * 旧的那个还没人 dispose）。这里把**同一 modelId 的加载 Promise 复用**：
+ * 超时**不删**它（删了就等于允许再加载一次），只有成功/失败 settle 时才删。
+ */
+const loading = new Map<string, Promise<LoadResult>>();
+//: 模型缓存代次：RESET_MODEL_CACHE 递增。用来丢弃"重新导入途中才完成"的旧加载结果（见 getPipeline）。
+let loadEpoch = 0;
 let lastNoModelDebug: any = null;
 //: 最近一次 API 请求里被护栏忽略的字段（messages/stream）。随 TRANSLATION 回包带给引擎记日志。
 let lastIgnored: string[] = [];
 
 async function getPipeline(modelId: string): Promise<LoadResult> {
   if (loadCache[modelId]) return loadCache[modelId];
-  const keys = await listModelKeys();
-  // 必须按**当前方向的具体模型目录**判断：发布包允许只装 en-zh 或 zh-en 一个方向。
-  // 以前只要库里有任意 opus-mt 键就继续，缺另一个方向时 pipeline() 会抛"文件缺失"，
-  // 被记忆化成可重试 error → 引擎无限重试，却永远不会提示用户去装缺失方向。
-  if (!keys.some(k => k.split('/').includes(modelId))) {
-    lastNoModelDebug = { keyCount: keys.length, sample: keys.slice(0, 6), modelId };
-    console.log('[translation-worker] no-model', JSON.stringify({ modelId, ...lastNoModelDebug }));
-    // 坑：缺模型**不记忆化**。用户在会话中途导入模型是正常操作，记忆化会让同一个
-    // worker 永远报 no-model（只能重启会话）。每次重查一遍 IndexedDB 键表只要几毫秒；
-    // 真正昂贵的 pipeline 加载成功后仍然记忆化，不受影响。
-    return { missing: true };
-  }
-  const t0 = Date.now();
-  try {
-    const pipe: Pipe = await pipeline('translation', modelId, { dtype: 'q8' });
-    console.log('[translation-worker] pipeline loaded', modelId, (Date.now() - t0) + 'ms');
-    return (loadCache[modelId] = { pipe });
-  } catch (e: any) {
-    console.log('[translation-worker] load-fail', modelId, (Date.now() - t0) + 'ms', e?.message || String(e));
-    // 加载失败（文件在但坏了/不兼容）保持记忆化：不记忆化的话每句都会重跑一遍
-    // 216MB 的模型加载，直接拖垮机器。修好模型后由 RESET_MODEL_CACHE 解除。
-    return (loadCache[modelId] = { error: e?.message || String(e) });
-  }
+  // 已有同样 modelId 的加载在跑：复用同一个 Promise（超时重投时靠这里避免二次加载）
+  const inflight = loading.get(modelId);
+  if (inflight) return inflight;
+  const task: Promise<LoadResult> = (async (): Promise<LoadResult> => {
+    const epochAtStart = loadEpoch;
+    const keys = await listModelKeys();
+    // 必须按**当前方向的具体模型目录**判断：发布包允许只装 en-zh 或 zh-en 一个方向。
+    // 以前只要库里有任意 opus-mt 键就继续，缺另一个方向时 pipeline() 会抛"文件缺失"，
+    // 被记忆化成可重试 error → 引擎无限重试，却永远不会提示用户去装缺失方向。
+    if (!keys.some(k => k.split('/').includes(modelId))) {
+      lastNoModelDebug = { keyCount: keys.length, sample: keys.slice(0, 6), modelId };
+      console.log('[translation-worker] no-model', JSON.stringify({ modelId, ...lastNoModelDebug }));
+      // 坑：缺模型**不记忆化**。用户在会话中途导入模型是正常操作，记忆化会让同一个
+      // worker 永远报 no-model（只能重启会话）。每次重查一遍 IndexedDB 键表只要几毫秒；
+      // 真正昂贵的 pipeline 加载成功后仍然记忆化，不受影响。
+      return { missing: true };
+    }
+    const t0 = Date.now();
+    try {
+      const pipe: Pipe = await pipeline('translation', modelId, { dtype: 'q8' });
+      // RESET_MODEL_CACHE 在加载途中到达：这份结果是按**旧文件**建的，不能进缓存
+      // （否则用户刚导入的新模型会被旧 pipeline 挡住），顺手释放，别让两个 session 并存。
+      if (epochAtStart !== loadEpoch) {
+        try {
+          const disposed = pipe?.dispose?.();
+          if (disposed && typeof disposed.then === 'function') void disposed.catch(() => {});
+        } catch { /* 已释放/版本无 dispose */ }
+        return { error: '模型已重新导入，本次加载作废（下一句会重新加载）' };
+      }
+      console.log('[translation-worker] pipeline loaded', modelId, (Date.now() - t0) + 'ms');
+      return (loadCache[modelId] = { pipe });
+    } catch (e: any) {
+      console.log('[translation-worker] load-fail', modelId, (Date.now() - t0) + 'ms', e?.message || String(e));
+      // 加载失败（文件在但坏了/不兼容）保持记忆化：不记忆化的话每句都会重跑一遍
+      // 216MB 的模型加载，直接拖垮机器。修好模型后由 RESET_MODEL_CACHE 解除。
+      return (loadCache[modelId] = { error: e?.message || String(e) });
+    }
+  })().finally(() => {
+    // 只有"settle"才清 in-flight：超时（job 兜底）到来时它必须还在，否则重投会再加载一次。
+    // 仅当没被 RESET 换掉时才删，避免误删后一次加载的记录。
+    if (loading.get(modelId) === task) loading.delete(modelId);
+  });
+  loading.set(modelId, task);
+  return task;
 }
 
 /**
@@ -186,7 +218,17 @@ async function translateViaApi(text: string, direction: 'auto' | 'zh-en' | 'en-z
     }
     const payload = await res.json().catch(() => null);
     const out = extractTranslation(payload);
-    console.log('[translation-worker] api done', (Date.now() - t0) + 'ms', JSON.stringify(out).slice(0, 80));
+    // F1（隐私）：**绝不打印译文/原文内容** —— 用户按 issue 模板贴控制台输出或录屏 DevTools 时，
+    // 语音内容会随日志外泄，而产品承诺"识别内容只在本机"。只留耗时与长度（排障足够定位慢/空）。
+    // 真要排查内容，显式打开开关：控制台执行 `globalThis.__easysubDebug = true`。默认关闭。
+    console.log('[translation-worker] api done', (Date.now() - t0) + 'ms',
+      'chars=' + (out ? out.length : 0), contentForDebug(out));
+    // A1：撞到 max_tokens 的响应是**看起来正常的半句译文**，绝不能当成功交付（会落库、还会
+    // 被当成该句的定稿）。按可重试失败抛错 → 引擎走既有退避重试，日志里能查到原因。
+    if (isTruncatedByLength(payload)) {
+      throw new Error(`译文被 token 上限截断（finish_reason=length，max_tokens=${maxNewTokens}）：`
+        + '本句将按退避重试；仍反复出现请换支持更长输出的模型');
+    }
     if (out == null) throw new Error('响应里没有译文（模型可能拒答或返回了别的格式）');
     return out;
   } catch (err: any) {
@@ -211,7 +253,23 @@ async function translateViaApi(text: string, direction: 'auto' | 'zh-en' | 'en-z
   }
 }
 
-async function translate(text: string, direction: 'auto' | 'zh-en' | 'en-zh', maxNewTokens = 128): Promise<string | null> {
+/**
+ * 调试开关（F1）：只有**显式打开**时才把原文/译文片段带进日志，默认返回空串。
+ * 为什么默认关：worker 的 console 会出现在用户的面板/DevTools 里，贴到 issue 就等于公开
+ * 语音内容；排障通常只看耗时与长度就够。用法：`globalThis.__easysubDebug = true`。
+ */
+function contentForDebug(text: any, limit = 80): string {
+  try {
+    const g: any = globalThis as any;
+    if (!g.__easysubDebug) return '';
+    return JSON.stringify(text ?? '').slice(0, limit);
+  } catch {
+    return '';
+  }
+}
+
+async function translate(text: string, direction: 'auto' | 'zh-en' | 'en-zh',
+                         maxNewTokens = translateTokenBudget(text)): Promise<string | null> {
   if (source === 'api') return translateViaApi(text, direction, maxNewTokens);
   setup();
   if (setupError) throw new Error(setupError);
@@ -224,12 +282,18 @@ async function translate(text: string, direction: 'auto' | 'zh-en' | 'en-zh', ma
   // 只会让每步多付一次 topk 计算——保持 1 即可。
   const t0 = Date.now();
   const out = await res.pipe!(text, { num_beams: 1, max_new_tokens: maxNewTokens });
-  console.log('[translation-worker] gen done', (Date.now() - t0) + 'ms', 'max_tokens=' + maxNewTokens, JSON.stringify(text).slice(0, 40));
+  // F1：只打耗时/预算/输入长度，**不打识别原文**（原文进日志 = 语音内容外泄，见 contentForDebug）。
+  console.log('[translation-worker] gen done', (Date.now() - t0) + 'ms', 'max_tokens=' + maxNewTokens,
+    'in_chars=' + String(text ?? '').length, contentForDebug(text, 40));
+  // A1③：内置模型路径**拿不到截断信号**（transformers.js v3 的结果只有 translation_text，
+  // 没有 finish_reason），所以这条路径只能靠调用方给的 token 预算兜底（见 translateTokenBudget）。
+  // 若将来输出里带上截断标志，必须在这里同样抛错重试，而不是把半句当成功返回。
   // 坑：v3 TranslationPipeline 输出字段是 `translation_text`（不是 Text2Text 的 `generated_text`），
   // 之前只读 generated_text 恒为 undefined → 译文恒空 → 被误判成"模型不可用"。
   const first = (Array.isArray(out) ? out[0] : out) as any;
   const result = first?.translation_text ?? first?.generated_text ?? '';
-  console.log('[translation-worker] result', JSON.stringify(result).slice(0, 120));
+  // F1：同样只留长度，不打译文内容。
+  console.log('[translation-worker] result', 'chars=' + String(result ?? '').length, contentForDebug(result, 120));
   const trimmed = String(result).trim();
   // 坑：空输出不是"缺模型"。以前这里返回 null，worker 把它标成 reason:'no-model'，
   // 引擎据此永久关闭整场翻译并提示"去安装模型"（模型明明装着）。空生成通常是模型/输入
@@ -248,13 +312,17 @@ let workChain: Promise<void> = Promise.resolve();
 // 后续所有翻译会永久排队且没有报错。到点按失败回包，让引擎按既有退避继续排队。
 // 已知折衷：transformers.js / IndexedDB 没有取消接口，超时只能"不再等"而不能终止在途
 // 推理；若它之后仍完成，可能与下一条并发（60s 已覆盖正常模型加载，超时基本等于真卡死）。
-const TRANSLATE_JOB_TIMEOUT_MS = 60000;
+//: 导出只为让测试能比对「引擎看门狗必须更晚放弃」这条不变式（tests/translate-api.test.mjs 的 T2）。
+export const TRANSLATE_JOB_TIMEOUT_MS = 60000;
 
 self.onmessage = (e: MessageEvent) => {
   const msg = e.data || {};
   // 模型（重新）导入后由宿主转发：清掉失败/缺模的加载缓存，让下一句直接用上新模型，
   // 正在运行的会话无需重启。成功的 pipeline 缓存也可安全清除——下次按需重载。
   if (msg.type === 'RESET_MODEL_CACHE') {
+    // 先递增代次：在途的加载完成时会发现自己已作废并自行 dispose（见 getPipeline），
+    // 不会把按旧文件建好的 pipeline 写回缓存。
+    loadEpoch++;
     for (const k of Object.keys(loadCache)) {
       // 直接删缓存会把旧 pipeline 持有的 onnxruntime session 留在 wasm 堆里；
       // 反复导入/切换模型时内存只增不减。transformers.js 的 Pipeline 有 dispose()，
@@ -265,6 +333,9 @@ self.onmessage = (e: MessageEvent) => {
       } catch { /* 已释放/版本无 dispose */ }
       delete loadCache[k];
     }
+    // in-flight 记录同样清掉：下次翻译要按**新导入的文件**重新加载。旧那条加载自己
+    // 会在 settle 时按代次作废并 dispose（见上面 loadEpoch 判断），不会重复进缓存。
+    loading.clear();
     setupError = null;
     return;
   }
@@ -299,8 +370,11 @@ self.onmessage = (e: MessageEvent) => {
     let timeoutTimer: any = null;
     lastIgnored = [];   // 每个任务独立；内置模型路径不会设置它，避免吃上一条 API 的残留
     try {
+      const reqText = String(msg.text ?? '');
       const text = await Promise.race([
-        translate(String(msg.text ?? ''), msg.direction || 'auto', msg.maxNewTokens ?? 128),
+        // 引擎（pumpTranslate）总会带 maxNewTokens；这里再按输入长度兜一次，别回落到写死的 128
+        // 导致长句译文被截断（A1）。「测试翻译」显式带 24，优先用它。
+        translate(reqText, msg.direction || 'auto', msg.maxNewTokens ?? translateTokenBudget(reqText)),
         new Promise<never>((_resolve, reject) => {
           timeoutTimer = setTimeout(
             () => reject(new Error(`翻译处理超时（>${Math.round(TRANSLATE_JOB_TIMEOUT_MS / 1000)} 秒）：模型加载或推理卡住`)),

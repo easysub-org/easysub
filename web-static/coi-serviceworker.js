@@ -47,6 +47,11 @@ if (typeof window === 'undefined') {
         const res = await fetch(req);
         // 只改成功的同源响应；opaqueredirect 等特殊响应不能重建
         if (res.status === 0 || res.type === 'opaqueredirect') return res;
+        // 台账 W2：静态托管常把目录 URL 301 到带尾斜杠的形式（/easysub → /easysub/）。
+        // 若我们在这里跟着重定向并把最终内容包成 200 返回，文档 URL 会**停在无斜杠形式**，
+        // 页面里所有相对路径（wasm/、subtitle.html…）都按父目录解析 → 整页资源 404。
+        // 导航请求必须把重定向原样交回浏览器，让它真正导航到带斜杠的最终 URL。
+        if (req.mode === 'navigate' && res.redirected) return Response.redirect(res.url, 302);
         return new Response(res.body, {
           status: res.status,
           statusText: res.statusText,

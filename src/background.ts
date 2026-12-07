@@ -67,6 +67,13 @@ let reconnectTimer: any = null;
 // 用 Date.now() 保证跨 SW 生命周期单调（重启间隔以秒计，毫秒时钟必然更大）。
 let sessionEpoch = Date.now();
 /**
+ * 本 SW 生命周期内**是否已经终结过会话**（cleanupAll 置 true，START 置 false）。
+ * 为什么需要它（B6）：RECONNECT 是 offscreen 在端口断开 1s 后补发的自愈消息，会与用户的
+ * STOP 交错。冷启动时内存 pipelineStatus 也是 'Stopped'，光看它会误杀正常自愈；
+ * 而"本实例跑过 cleanupAll"就等价于"这场会话已经明确结束"，据此丢弃残余 RECONNECT 才准。
+ */
+let sessionTerminated = false;
+/**
  * **我们自己**正在关闭的 offscreen 端口（盲审 S3：用时间戳是错的，两个方向都错 ——
  * ① START 的 !reuseDoc 分支没盖戳，原 bug 仍在；② 2 秒窗口会把"停止后马上重试"的真断开
  * 一起吞掉 → 会话永远停在 Running、无字幕无错误）。改成**按端口身份**精确识别：
@@ -91,6 +98,12 @@ const bgLogs = createLogBuffer();
 let logFlushTimer: any = null;
 //: 出错时不要把唯一显示端（悬浮字幕窗）关掉——用户得看见原因（"闪一下就没了"曾是最差体验）。
 let keepFloatingForNotice = false;
+// B2：错误收敛时页内叠层被刻意留下显示原因（cleanupAll 的 keepDisplayForNotice），
+// 但用户可能根本不点那条提示 —— 定时兜底到点后收掉，否则冻结的字幕框会永久留在页面上
+// （页内叠层只能靠刷新页面摘掉）。
+let noticeHideTimer: any = null;
+// 与 noticeHideTimer 配对：新会话开始时据此判断"上一场留在旧页的那块叠层该收掉还是复用"。
+let noticeHideTabId: number | null = null;
 
 /** 记一条并广播。`meta`（id/t）用于**沿用调用方的身份** —— 面板自己记过的那条会带着
  *  同一个 id 回来，去重才命中（否则同一条在日志窗里出现两三遍，独立审查 B1）。 */
@@ -266,13 +279,58 @@ async function openFloating() {
   persistFloatingWin();
 }
 
-function closeFloating() {
-  if (floatingWinId != null) {
-    chrome.windows.remove(floatingWinId).catch(() => {});
-    // floatingWinId/floatingPort 与镜像由下方 onRemoved 监听器统一清理。
+//: 关窗理由：'session-end' = 会话结束/切换显示端（程序性，但语义上窗口该没了）；
+//: 'overlay-hidden' = 用户只是把字幕藏起来（会话必须继续）。
+type FloatingCloseReason = 'overlay-hidden' | 'session-end';
+/**
+ * 我们为了"隐藏字幕"而主动关掉的悬浮窗 id（B1）。
+ * 为什么按窗口 id 记账而不是一个布尔标记：closeFloating 现在会回源 storage.session 取 id
+ * （见下），异步链路上可能连着关多次；布尔标记会被后一次覆盖、被前一次消费。
+ * 标记在 windows.onRemoved 里**消费掉**（delete），绝不能让下一次真正由用户点的 ✕ 命中它 ——
+ * 那会把"用户关窗即停"误判成隐藏，会话永不收敛。
+ */
+const hiddenFloatingWinIds = new Set<number>();
+
+function closeFloating(reason: FloatingCloseReason = 'session-end'): Promise<void> {
+  return (async () => {
+    // B4：floatingWinId 是内存值，SW 被回收后归零；openFloating/handleFloatingClosed 都会
+    // 回源 storage.session 的镜像，唯独关窗不回源 → 冷启动后（system/mic）点停止，
+    // 悬浮窗留在桌面上关不掉。统一先回源，取不到再退回内存值。
+    const epochAtEntry = sessionEpoch;
+    let id = floatingWinId;
+    try {
+      const stored = (await chrome.storage.session.get(FLOATING_WIN_KEY))[FLOATING_WIN_KEY];
+      if (typeof stored === 'number') id = stored;
+    } catch { /* storage 异常：退回内存值，与旧行为一致 */ }
+    if (id == null) return;
+    // 坑：回源多了一次 await。期间用户可能"停止→立刻开始"，新会话的 openFloating 命中的
+    // 正是这个旧窗口（只做聚焦复用）—— 此刻再 remove 会把新会话唯一的显示端关掉。
+    // 代次变过 + 窗口仍是当前窗口 + 正在跑 = 窗口已被新会话接管，放弃这次关窗。
+    if (reason === 'session-end' && sessionEpoch !== epochAtEntry
+        && pipelineStatus === 'Running' && floatingWinId === id) return;
+    // B1：**先**登记"这次是我们为了隐藏字幕关的"，onRemoved 才能把它与用户关窗区分开。
+    // `alreadyMarked` 处理连点两次隐藏的竞态：第一次 remove 已生效、onRemoved 还没派发时，
+    // 第二次 remove 会 reject —— 此时**不能**把标记删掉，否则那边的 onRemoved 会按
+    // "用户关窗即停"处理，刚好把这场本想继续的会话杀掉。
+    if (reason === 'overlay-hidden') {
+      const alreadyMarked = hiddenFloatingWinIds.has(id);
+      hiddenFloatingWinIds.add(id);
+      try {
+        await chrome.windows.remove(id);
+      } catch {
+        // 窗口早就不在了（或移除失败）：没被登记过就顺手撤销，免得这条标记反过来
+        // 吞掉一次真正的用户关窗
+        if (!alreadyMarked) hiddenFloatingWinIds.delete(id);
+      }
+    } else {
+      try {
+        await chrome.windows.remove(id);
+      } catch { /* 窗口已经不在了：无事可做 */ }
+    }
+    // floatingWinId/floatingPort 与镜像由 onRemoved 监听器统一清理。
     // 这里**不要**抢先清空内存值：那样 onRemoved 就认不出关的是哪个窗口，
     // floatingPort 会一直挂着，后续消息继续发给一个已消失的窗口。
-  }
+  })();
 }
 
 function persistSession() {
@@ -326,6 +384,24 @@ async function ensureOffscreen() {
     )
     .finally(() => { ensureOffscreenInFlight = null; });
   await ensureOffscreenInFlight;
+}
+
+/**
+ * offscreen 文档是否**真的活着**（B3）。
+ * 为什么不能只信快照：storage.session 里的 Running 快照可能比 offscreen 文档活得久
+ * （SW 与文档一起被回收、系统内存压力下文档被丢弃）。不看存活就回填 Running，
+ * 面板会长期显示"识别中"，而点停止时内存里没有任何可收尾的东西（captureTabId 还是空）。
+ * 两处刻意的宽松：① 手机/平板的扩展平台没有 chrome.offscreen（可选链 + try/catch）；
+ * ② 查询本身失败时**不否决**快照 —— 正常冷启动窗口里 offscreen 确实在跑，误判成
+ * "已停止"会让用户以为会话丢了。
+ */
+async function isOffscreenAlive(): Promise<boolean> {
+  if (offscreenPort) return true;
+  try {
+    const off: any = (chrome as any).offscreen;
+    if (typeof off?.hasDocument !== 'function') return true; // 无此 API：保持旧行为，不否决
+    return (await off.hasDocument()) === true;
+  } catch { return true; }
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -447,7 +523,10 @@ chrome.runtime.onConnect.addListener((port) => {
         // 现在：进日志 + 给浮窗发一条常驻提示（浮窗是采集时唯一看得见的界面）。
         logLine('warn', 'helper', p.message);
         notifyFloating('info', p.message);
-        sendToPopup({ type: 'LOG', message: p.message });
+        // B9：**原样**转发 HELPER_SILENT，不要改写成 LOG —— 面板有独立分支（panel.ts 的
+        // HELPER_SILENT：不带"错误："前缀、不置 Stopped），而 Web 端（web/host.ts）本来就是
+        // 原样发的；改写成 LOG 会让扩展端永远走不到那个分支，两端语义分叉。
+        sendToPopup({ type: 'HELPER_SILENT', message: p.message });
       } else if (p.type === 'STATUS_CHANGED' || p.type === 'ERROR' || p.type === 'LEVEL') {
         sendToFloating(p);
       }
@@ -466,8 +545,8 @@ chrome.runtime.onConnect.addListener((port) => {
       } else if (p.type !== 'SENTENCE_DONE' && p.type !== 'HELPER_SILENT') {
         // 坑：SENTENCE_DONE 不能走这里原样转发——下方盖章块会再发一份带 ts 的，
         // 不排除的话 popup 每句收两条（一条无时标一条有），列表重复。
-        // HELPER_SILENT 也排除：上面已按 LOG 转发过一次，原样再发会让面板打出
-        // 第二条、还带"错误："前缀——它不是故障（独立审查抓的）。
+        // HELPER_SILENT 也排除：上面已按 HELPER_SILENT 转发过一次（面板有自己的分支，
+        // 不会当故障），原样再发会让面板打出第二条、还带"错误："前缀——它不是故障。
         sendToPopup(p);
       }
       if (p.type === 'ERROR') {
@@ -494,23 +573,66 @@ chrome.runtime.onConnect.addListener((port) => {
       }
       if (msg.payload?.type === 'RECONNECT') {
         if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        // B6：下面的恢复体跨多个 await，而这条消息与用户 STOP 会交错 —— 先记下入口代次，
+        // 每个异步恢复点都比对；代次前进（START/STOP 各 +1）即说明本消息已过期。
+        const epochAtEntry = sessionEpoch;
         console.log('[TM BG] offscreen 重连, status=', msg.payload.status, 'tabId=', msg.payload.tabId);
-        pipelineStatus = msg.payload.status;
         const reviveSource: 'tab' | 'system' | 'mic' | 'helper' | 'page' =
           msg.payload.source === 'system' || msg.payload.source === 'mic'
             || msg.payload.source === 'helper' || msg.payload.source === 'page'
             ? msg.payload.source : 'tab';
+        const ignoreReconnect = (why: string) => {
+          console.log('[TM BG] 忽略 RECONNECT（' + why + '）: status=', msg.payload.status,
+            'terminated=', sessionTerminated, 'mem=', pipelineStatus);
+        };
+        // B6 入口判据，命中任一即整条忽略（只记一行日志）：
+        // ① 非 Running：没有可复活的会话，更不能拿它覆盖用户刚做的停止；
+        // ② sessionTerminated：本 SW 生命周期内已跑过 cleanupAll = 会话已明确终结，
+        //    这是残余 RECONNECT。**不能**直接用 `pipelineStatus !== 'Running'` 一刀切：
+        //    SW 冷启动时内存就是 'Stopped' 初值，那样会把正常自愈杀掉（这正是 sessionTerminated
+        //    要区分的"冷启动 vs 已停止"）；
+        // ③ 端口已不是当前端口：发消息的文档已被新文档替换，它上报的状态必然过期。
+        if (msg.payload.status !== 'Running') { ignoreReconnect('非 Running'); return; }
+        if (sessionTerminated) { ignoreReconnect('会话已终结'); return; }
+        if (port !== offscreenPort) { ignoreReconnect('旧文档端口'); return; }
+        // 内存已认为在跑：只有"上报的就是当前这一场"才继续（幂等刷新 —— 例如 GET_STATUS 刚
+        // 从快照复活过，显示端仍需按 ensureOverlay 重注入）；上报的会话与我们记的不一致时，
+        // 就是旧文档在"停止→重新开始"后抢发的那条，会把新会话写成旧音源/旧标签页。
+        if (pipelineStatus === 'Running') {
+          const sameTab = (reviveSource === 'tab' || reviveSource === 'page')
+            ? (msg.payload.tabId ?? null) === captureTabId
+            : true;
+          if (reviveSource !== sessionSource || !sameTab) { ignoreReconnect('与当前会话不一致'); return; }
+        }
+        pipelineStatus = msg.payload.status;
         sessionSource = reviveSource;
         if (msg.payload.status === 'Running' && reviveSource !== 'tab' && reviveSource !== 'page') {
           // system/mic 模式自愈：无标签页可校验，直接恢复会话状态（悬浮窗/popup 靠扇出消息刷新）
           captureTabId = null;
           const backfill = !sessionStartedAt
             ? chrome.storage.session.get(SESSION_KEY).then((stored) => {
-                const sess = stored[SESSION_KEY] as { startedAt?: number } | undefined;
+                const sess = stored[SESSION_KEY] as { startedAt?: number; status?: string } | undefined;
                 if (sess?.startedAt) sessionStartedAt = sess.startedAt;
+                // 冷启动自愈的旁证：persistSession 只在 Running 时写快照，读到就说明 SW 死前
+                // 真有一场会话在跑；读不到仍照旧自愈（快照写失败不该剥夺自愈能力），只留日志。
+                if (sess?.status !== 'Running') {
+                  console.log('[TM BG] RECONNECT 自愈但没有 Running 快照，按上报状态恢复');
+                }
               }).catch(() => {})
             : Promise.resolve();
-          backfill.then(() => {
+          backfill.then(async () => {
+            // B6：await 期间用户可能已停止/开了新会话 —— 过期就绝不能把 Running 写回去
+            // （旧实现无条件 sendToPopup + persistSession，面板会跳回"识别中"且快照复活幽灵会话）。
+            if (sessionEpoch !== epochAtEntry || sessionTerminated) return;
+            // B4 附带：冷启动自愈后 floatingWinId 仍是内存初值 null，而窗口其实还开着，
+            // 于是"点停止不退窗"。这里只把**已存在的**窗口 id 读回内存，绝不新建窗口 ——
+            // 用户可能是刻意隐藏了字幕（那种情况 storage 里本来就没有 id，见 persistFloatingWin）。
+            if (floatingWinId == null) {
+              try {
+                const storedWin = (await chrome.storage.session.get(FLOATING_WIN_KEY))[FLOATING_WIN_KEY];
+                if (typeof storedWin === 'number') floatingWinId = storedWin;
+              } catch { /* 读不到就维持 null：closeFloating 自己也会回源 storage */ }
+            }
             sendToPopup({ type: 'STATUS_CHANGED', status: 'Running', startedAt: sessionStartedAt });
             persistSession();
           });
@@ -520,6 +642,8 @@ chrome.runtime.onConnect.addListener((port) => {
           // "关标签页自动停止"会被这条自愈路径原样绕过（复活后继续解码静音）。
           const reviveTabId = msg.payload.tabId;
           chrome.tabs.get(reviveTabId).then(async () => {
+            // B6：chrome.tabs.get 是异步的，期间可能已 STOP 或开了新会话 —— 过期上报不能复活
+            if (sessionEpoch !== epochAtEntry || sessionTerminated) return;
             // 坑：冷启动后内存 sessionStartedAt=0，必须先从快照回填真实开始时刻，
             // 否则下面 persistSession 整对象覆写会把重启前盖的章抹掉、popup 计时归零
             // （对齐 onRemoved 路径 :281 的回填做法）
@@ -541,15 +665,21 @@ chrome.runtime.onConnect.addListener((port) => {
             // 并补齐权威锁态/字号/回看选项（与 START / onUpdated 同一条路径）。
             await ensureOverlay(id, '后台自愈').catch(() => {});
             // 等它期间用户可能已停止/开了新会话：不要拿过期 id 继续补状态。
-            if (pipelineStatus !== 'Running' || captureTabId !== id) return;
+            // B6：再加上入口代次比对 —— 残余 RECONNECT 的 async 恢复点同样要作废。
+            if (sessionEpoch !== epochAtEntry || pipelineStatus !== 'Running' || captureTabId !== id) return;
             // 状态文案走 STATUS_TEXT 独立通道（见 offscreen.ts sendStatus 注释）：
             // 借 TEXT_CHANGED 会把"正在等待音频"当成一句字幕写进字幕行。
             sendToTab(id, { type: 'STATUS_TEXT', key: 'waiting' });
+            // B5：显示端（页内叠层）刚从"随旧文档销毁"里被重新注入回来，让它立刻补出当前句，
+            // 与浮窗 onConnect 分支保持一致；否则自愈后要等下一句定稿才重新出字。
+            try { offscreenPort?.postMessage({ type: 'RESEND_CURRENT_TEXT' }); } catch {}
             // 坑：startedAt 必须带上（可能为 0）——popup 据此校准计时基准；
             // 且这行要放在回填之后，否则转发的还是 0
             sendToPopup({ type: 'STATUS_CHANGED', status: 'Running', startedAt: sessionStartedAt });
             persistSession();
           }).catch(() => {
+            // B6：已过期的上报不能拆掉当前会话（用户可能刚停止又开了新的）
+            if (sessionEpoch !== epochAtEntry) return;
             // 标签页已不存在：offscreen 还在空转解码静音，走统一清理把文档整个关掉。
             // 此时本 SW 的 offscreenPort 多半为 null（冷启动），STOP_OFFSCREEN 发不出去，
             // cleanupAll 里无条件执行的 closeDocument 是最后兜底，足以销毁文档终止一切循环。
@@ -563,6 +693,16 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onDisconnect.addListener(() => {
     console.log('[TM BG] offscreen 端口断开, pipelineStatus=', pipelineStatus);
+    // B8：端口断了 = 文档（以及它里面的翻译引擎）已经没了，所有待决的"测试翻译"应答
+    // 都不可能再回来。不在这里结算，面板就会永久停在"翻译测试中"（按钮卡在取消态），
+    // 只有超时兜底才能脱身。统一按 engine-closed 收尾，并清空表。
+    // 放在最前面：后面的 `offscreenPort !== port` / `Running` 早退与结算无关。
+    for (const key of Object.keys(translateTestResolvers)) {
+      const id = Number(key);
+      const cb = translateTestResolvers[id];
+      delete translateTestResolvers[id];
+      try { cb({ ok: false, error: 'engine-closed' }); } catch { /* 通道已失效：忽略 */ }
+    }
     if (offscreenPort !== port) return;
     offscreenPort = null;
     if (pipelineStatus !== 'Running') return;
@@ -778,9 +918,14 @@ function cleanupAll() {
   // 坑：任何清理都必须作废在途的 START 异步体——否则 STOP 后残余启动代码会重建
   // offscreen 文档并恢复采集（幽灵会话）。自增代次后，START 各恢复点的比对全部失配。
   sessionEpoch++;
+  // 会话已明确终结：残余的 RECONNECT（offscreen 端口断开 1s 后补发）据此作废（B6）
+  sessionTerminated = true;
   sessionStartedAt = 0; // 会话终结即清开始戳（epoch 失配/STOP/错误清理统一走这里）
   bgLevels = []; // 波形快照随之清空：停止后的面板不再显示已结束会话的电平残留
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  // 上一场的"兜底隐藏叠层"定时器同样作废（下面若仍要保留提示会重新武装）
+  if (noticeHideTimer) { clearTimeout(noticeHideTimer); noticeHideTimer = null; }
+  noticeHideTabId = null;
   // mic 的采集端在悬浮窗里：下面"保留浮窗看错误"的分支必须先知道本场是不是 mic ——
   // sessionSource 紧接着就会被重置成 'tab'（复核 P0-2 时正是这里踩了：判断写在重置之后，
   // 于是麦克风永不停止采集，tsc 还会报"两个类型没有交集"）。
@@ -835,6 +980,19 @@ function cleanupAll() {
       if (!sameTabSession) hideOverlay(tabId);
     }, 300);
   }
+  // B2 兜底：保留提示时页内叠层被刻意留下（让用户读到"为什么停了"）。正常收尾是用户点掉
+  // 那条提示 → content.js 经 OVERLAY_NOTICE_DISMISSED 让 bg 隐藏；但旧页面可能没装新脚本，
+  // 用户也可能一直不点 —— 到点无论如何收掉，否则冻结字幕框永久留在页面上。
+  // 与上面 300ms 补藏同一判据：该标签页正在跑新会话时绝不能藏（那是新字幕层）。
+  if (tabId != null && keepDisplayForNotice) {
+    noticeHideTabId = tabId;
+    noticeHideTimer = setTimeout(() => {
+      noticeHideTimer = null;
+      noticeHideTabId = null;
+      const sameTabSession = pipelineStatus === 'Running' && captureTabId === tabId;
+      if (!sameTabSession) hideOverlay(tabId);
+    }, 12000);
+  }
   // 坑：closeDocument 销毁 offscreen 文档的同时会截断它经 port 回传状态的通道，
   // 终态必须由 bg 在这里显式补发，否则已经打开的 popup 会永远停在 Running 界面。
   // （手动停止时 popup 本地已自行置为 Stopped，重复收到同一终态是幂等的。）
@@ -861,7 +1019,8 @@ function cleanupAll() {
     // （clearFloatingNotice）才该清。
     if (wasMic) sendToFloating({ type: 'MIC_CAPTURE_STOP' });
   } else {
-    closeFloating();
+    // 会话结束：关窗是语义上的"该没了"，不是"隐藏字幕"（B1 的 reason 区分）
+    void closeFloating('session-end');
   }
   // 独立审查 B2-B：保留浮窗时也必须把终态推给它 —— 否则被留下的窗口仍显示"运行中"的
   // 停止按钮与旧加载文案（它会跨会话复用），用户点一下才触发第二次 cleanupAll 关掉。
@@ -915,6 +1074,8 @@ async function startRecognition(msg: any, respond: () => void) {
   // 否则就是"用户已停止但采集继续"的幽灵会话。
   // 提到 try 外：外层 catch 也要核对代次（见 catch 内注释）。
   const myEpoch = ++sessionEpoch;
+  // B6：新会话开始 = 会话重新"活着"，此后到达的 RECONNECT 不能再被当成残余消息丢弃
+  sessionTerminated = false;
   const stale = () => myEpoch !== sessionEpoch;
   try {
     // 坑：上一会话可能刚被"关标签页自动停止"清理，其 closeDocument 是异步生效的；
@@ -990,6 +1151,17 @@ async function startRecognition(msg: any, respond: () => void) {
         || msg.source === 'page' ? msg.source : 'tab';
     sessionSource = source;
     captureTabId = (source === 'tab' || source === 'page') ? (msg.tabId || null) : null;
+    // B2：上一场 ERROR 时留在旧页的"兜底隐藏"定时器不能带进新会话 —— 这里撤掉它并按同一
+    // 判据收尾：新会话恰好要复用同一标签页的叠层（tab/page 且要显示）就保留，
+    // 否则立刻收掉旧页那块冻结字幕框（撤掉定时器后它再也没人管，只能刷新页面才消失）。
+    if (noticeHideTimer) { clearTimeout(noticeHideTimer); noticeHideTimer = null; }
+    if (noticeHideTabId != null) {
+      const staleTab = noticeHideTabId;
+      noticeHideTabId = null;
+      const reuseTabOverlay = captureTabId === staleTab
+        && (source === 'tab' || source === 'page') && msg.overlayVisible !== false;
+      if (!reuseTabOverlay) hideOverlay(staleTab);
+    }
     sessionStartedAt = Date.now(); // START 成功即盖会话开始戳，计时基准唯一事实源
     persistSession();
     // 独立审查 B2-A：新会话开始 → 上一场留下的错误提示必须撤掉。浮窗是跨会话复用的
@@ -1008,13 +1180,17 @@ async function startRecognition(msg: any, respond: () => void) {
       if (source === 'mic' || msg.overlayVisible !== false) {
         openFloating().catch((e) => console.log('[TM BG] 自动打开悬浮字幕窗失败:', e));
       } else {
-        closeFloating();
+        // B1：这是"用户没勾显示字幕"导致的程序性关窗，绝不能让它被当成"用户关掉唯一显示端"
+        // 而把刚启动的会话（system/helper 音源）当场拆掉。
+        void closeFloating('overlay-hidden');
       }
       // mic：悬浮窗已在（二次启动复用旧窗，不会有新的 onConnect）→ 直接下采集令；
       // 新开窗口则等 onConnect 补发。floating 侧对重复指令幂等，双发无害。
       if (source === 'mic' && floatingPort) sendToFloating({ type: 'MIC_CAPTURE_START' });
     } else {
-      closeFloating();
+      // tab/page 音源的字幕在页内叠层，浮窗（上一场错误留下的）按会话结束处理；
+      // handleFloatingClosed 对 'tab'/'page' 本来就不清理，这里统一 reason 保持语义清晰。
+      void closeFloating('session-end');
     }
     if (captureTabId && msg.overlayVisible) {
       // 统一走 ensureOverlay：探测→注入（带重试）→显示→补权威锁态/字号/回看选项，
@@ -1134,7 +1310,7 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'SYNC_API_ORIGIN') {
     // 面板每次保存 API 设置都同步一次（改地址就替换规则；清空地址就撤掉规则）
     void syncApiOriginRule(String(msg.base || ''));
@@ -1175,8 +1351,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const api = msg.api || apiSettingsFromPrefs((prefsR as any)?.tmspeech_prefs || {});
       // 测试前再同步一次规则：用户可能刚改完地址就点测试（避免"先测后生效"的假失败）
       void syncApiOriginRule(api.base);
+      // B8：上面 await 过 storage，期间端口可能已被 cleanupAll / START 关掉（closeDocument
+      // 会断开端口）—— 必须重判，否则 postMessage 抛 TypeError（未处理的拒绝）且面板永远
+      // 等不到应答（"测试翻译"按钮永久卡在取消态）。
+      if (!offscreenPort) { sendResponse({ ok: false, error: 'offscreen-not-ready' }); return; }
       translateTestResolvers[id] = sendResponse;
-      offscreenPort.postMessage({ type: 'TRANSLATE_TEST', id, text: msg.text, direction: msg.direction, api });
+      try {
+        offscreenPort.postMessage({ type: 'TRANSLATE_TEST', id, text: msg.text, direction: msg.direction, api });
+      } catch {
+        // 端口恰好在这条语句上断开：同样要结算，否则这个 resolver 永远挂着
+        delete translateTestResolvers[id];
+        sendResponse({ ok: false, error: 'offscreen-not-ready' });
+      }
     })();
     return true;
   }
@@ -1198,48 +1384,87 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
-  if (msg.type === 'INJECT_TEST') {
-    (async () => {
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      const tabId = tabs[0]?.id;
-      if (tabId) {
-        const already = await isContentScriptInjected(tabId);
-        if (!already) {
-          await chrome.scripting.executeScript({
-            target: { tabId },
-            files: ['content.js'],
-          }).catch(() => {});
-        }
-        sendToTab(tabId, { type: 'TEST_SHOW' });
-      }
-    })();
-  }
-
   if (msg.type === 'GET_STATUS') {
     // 坑：locked 不能只读内存缓存——SW 重启后 overlayLocked 归零，会向 popup 谎报
     // locked=false 而页面字幕层实际仍锁定。改为异步回源 storage（唯一事实源）。
     // 处理器因此异步化：必须保持 return true，否则 sendResponse 通道在监听器返回后
     // 即关闭，popup 永远收不到响应（其余同步分支不受影响，各自显式 sendResponse）。
     // 坑：locked 与 startedAt 分属 storage.local / storage.session，Promise.all 双读合并
-    Promise.all([
-      chrome.storage.local.get(LOCK_KEY),
-      chrome.storage.session.get(SESSION_KEY),
-    ]).then(([lockR, snapR]) => {
-      const sess = snapR[SESSION_KEY] as { tabId: number; status: string; startedAt?: number } | undefined;
+    (async () => {
+      const [lockR, snapR] = await Promise.all([
+        chrome.storage.local.get(LOCK_KEY),
+        chrome.storage.session.get(SESSION_KEY),
+      ]);
+      const sess = snapR[SESSION_KEY] as
+        { tabId: number; status: string; source?: string; startedAt?: number } | undefined;
       // 坑：SW 冷启动后内存 pipelineStatus/sessionStartedAt 都是初值（'Stopped'/0），而
       // offscreen 文档独立于 SW 存活，会话可能仍在跑。快照只在 Running 时写入、停止时删除，
       // 所以"内存说停了但对快照说在跑"只可能是 SW 刚被唤醒——此时以快照为准，
       // 否则 popup 会在冷启动窗口期把正在跑的会话显示成已停止、停止键变灰。
-      const status = pipelineStatus === 'Running' ? pipelineStatus : (sess?.status === 'Running' ? 'Running' : pipelineStatus);
+      let status: string = pipelineStatus === 'Running'
+        ? pipelineStatus
+        : (sess?.status === 'Running' ? 'Running' : pipelineStatus);
+      let revivedFromSnapshot = false;
+      if (status === 'Running' && pipelineStatus !== 'Running') {
+        // B3：采信快照**之前**先校验引擎真的还活着。SW 与 offscreen 文档先后被回收
+        // （休眠、系统内存压力）时快照会残留，面板于是长期显示"识别中"、点停止时
+        // 内存里却没有任何可收尾的东西。文档不在了就按已停止处理并删掉幽灵快照。
+        if (!(await isOffscreenAlive())) {
+          console.log('[TM BG] 会话快照指向的 offscreen 文档已不存在，重置为已停止');
+          logLine('warn', 'session', '识别引擎已不在，会话已重置为已停止');
+          chrome.storage.session.remove(SESSION_KEY).catch(() => {});
+          status = 'Stopped';
+        } else {
+          revivedFromSnapshot = true;   // 正常冷启动窗口：文档真在跑，照旧以快照为准
+        }
+      }
       const startedAt = (status === 'Running' && sess?.startedAt) || sessionStartedAt || 0;
       // 回填内存，后续同步判断（如 onRemoved 守卫）不必再等一次异步读
-      if (status !== pipelineStatus) { pipelineStatus = status; if (!sessionStartedAt && startedAt) sessionStartedAt = startedAt; }
+      if (status !== pipelineStatus) {
+        pipelineStatus = status;
+        if (!sessionStartedAt && startedAt) sessionStartedAt = startedAt;
+        // B3 附带：从快照复活时把标签页/音源引用一并补回内存 —— 否则用户点停止时
+        // cleanupAll 拿到的是空 captureTabId：页内叠层不会被隐藏（冻结字幕框残留），
+        // page 音源也不会收到 PAGE_AUDIO_STOP。只在内存确实是空的时补，不覆盖已知状态。
+        if (revivedFromSnapshot) {
+          if (captureTabId == null && typeof sess?.tabId === 'number') captureTabId = sess.tabId;
+          const src = sess?.source;
+          if (src === 'system' || src === 'mic' || src === 'helper' || src === 'page') sessionSource = src;
+        }
+      }
       sendResponse({ status, locked: lockR[LOCK_KEY] === true, startedAt, levels: bgLevels.slice() });
-    }).catch(() => {
+    })().catch(() => {
       // storage 异常时退化为内存缓存值，至少不阻塞 popup 初始化。
       sendResponse({ status: pipelineStatus, locked: overlayLocked, startedAt: sessionStartedAt, levels: bgLevels.slice() });
     });
     return true;
+  }
+
+  if (msg.type === 'OVERLAY_NOTICE_DISMISSED') {
+    // B2：页内叠层上那条"为什么停了"的提示被用户点掉 = 看完了，此刻才该把冻结的字幕框
+    // 收起来。ERROR 收敛时 cleanupAll 刻意跳过了隐藏（keepDisplayForNotice），而以前
+    // content.ts 没接 onNoticeDismiss → 谁也不会再隐藏，那个框永久留在页面上。
+    // 标签页优先取发送方（收敛后 captureTabId 已是 null，回源不了）；
+    // msg.tabId 留给以后可能的显式指定。
+    const tabId = sender?.tab?.id ?? (typeof msg.tabId === 'number' ? msg.tabId : null) ?? captureTabId;
+    sendResponse({ ok: true });
+    void (async () => {
+      // **只在会话确实已停时才收整块叠层**：运行中也会有常驻提示（助手静音降级等），
+      // 那种情况下点掉提示只需提示本身消失（overlay 内部已 clearNotice），
+      // 把正在出字的字幕层整块摘掉就是回归。
+      // 内存是初值（SW 刚被唤醒）时回源快照，避免把在跑的会话误判成"已停"。
+      let running = pipelineStatus === 'Running';
+      if (!running) {
+        try {
+          const sess = (await chrome.storage.session.get(SESSION_KEY))[SESSION_KEY] as
+            { status?: string } | undefined;
+          running = sess?.status === 'Running' && (await isOffscreenAlive());
+        } catch { /* 读不到快照：按"已停"处理（那个框本来就再没人收） */ }
+      }
+      if (running) return;
+      hideOverlay(tabId ?? null);
+    })();
+    return;
   }
 
   if (msg.type === 'OVERLAY_TOGGLE') {
@@ -1248,7 +1473,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // 坑：本页可能从一开始就"显示字幕=关"，START 时没走 ensureOverlay → content.js
         // 根本没注入；这里只 sendToTab 会因"没有接收端"被静默吞掉，用户勾上后页面
         // 永远不出字幕。显示时走 ensureOverlay（探测→注入→显示）；隐藏仍可直接发。
-        void ensureOverlay(captureTabId, '用户打开字幕', true).catch(() => {});
+        const tabId = captureTabId;
+        void ensureOverlay(tabId, '用户打开字幕', true)
+          .then((injected) => {
+            // B7：隐藏时发的是 OVERLAY_TOGGLE visible:false，页内叠层走 destroy() ——
+            // lastDoneSeq/recentSentences 一起清零，重新勾上后是**空实例**：不补发当前句
+            // 就是一片空白，且后续译文按 seq 路由全部失配（定稿挂不到对应行）。
+            // 与浮窗 onConnect / RECONNECT 自愈 / 页面导航三处同一口径。
+            if (!injected) return;                                    // 叠层没建起来：无接收端，发了也白发
+            if (pipelineStatus !== 'Running' || captureTabId !== tabId) return; // 期间停止/换页
+            try { offscreenPort?.postMessage({ type: 'RESEND_CURRENT_TEXT' }); } catch {}
+          })
+          .catch(() => {});
       } else {
         sendToTab(captureTabId, { type: 'OVERLAY_TOGGLE', visible: msg.visible });
       }
@@ -1258,8 +1494,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       // **例外：mic 会话不能关**（复核 P2-8）—— 浮窗就是麦克风的采集端，关窗会被
       // handleFloatingClosed 当成"用户关窗即停"处理（静默结束整场识别）。mic 想让字幕
       // 消失目前只能停会话，这一点写进面板的音源提示里。
+      // B1：system/helper 以前漏了这条例外 —— 用户只是想"把字幕藏起来"，closeFloating 却
+      // 触发 onRemoved → handleFloatingClosed 在 Running 下 cleanupAll，整场识别被杀。
+      // 现在关窗带上 'overlay-hidden' 理由，onRemoved 只回收窗口引用、会话继续。
       if (msg.visible) openFloating().catch((e) => console.log('[TM BG] 打开悬浮字幕窗失败:', e));
-      else if (sessionSource !== 'mic') closeFloating();
+      else if (sessionSource !== 'mic') void closeFloating('overlay-hidden');
     }
   }
 
@@ -1274,6 +1513,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === 'SET_FONT_SIZE') {
     sendToDisplays({ type: 'SET_FONT_SIZE', fontSize: msg.fontSize });
+    // B9：浮窗 A+/A− 的字号回流只发给了**显示端**，面板自己的滑块因此滞后（用户会看到
+    // "字幕变大了、面板还停在旧字号"，下次拖滑块又从旧值起跳）。面板有对应分支
+    // （panel.ts 的 SET_FONT_SIZE → syncFontSizeFromHost），补推一份；显示端不要重复发。
+    sendToPopup(msg);
   }
 
   if (msg.type === 'SET_PREV_OPTS') {
@@ -1324,20 +1567,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     // popup 的偏好修改（PREFS_PATCH 等）实时同步到页内叠层与悬浮窗
     sendToDisplays(msg.payload);
   }
-
-  if (msg.type === 'FORWARD_TO_POPUP') {
-    sendToPopup(msg.payload);
-    if (msg.payload?.type === 'STATUS_CHANGED') { pipelineStatus = msg.payload.status; persistSession(); }
-  }
-
-  // —— 悬浮字幕窗：开合统一走 openFloating()/closeFloating()，START 时按音源自动触发 ——
-  if (msg.type === 'OPEN_FLOATING') {
-    openFloating().catch((e) => console.log('[TM BG] 打开悬浮字幕窗失败:', e));
-  }
-
-  if (msg.type === 'CLOSE_FLOATING') {
-    closeFloating();
-  }
 });
 
 // 悬浮窗被用户关闭：system/mic 模式下它是唯一显示端（mic 模式还兼任采集端）——
@@ -1347,6 +1576,10 @@ chrome.windows.onRemoved.addListener((closedWinId) => {
 });
 
 async function handleFloatingClosed(closedWinId: number) {
+  // B1：**先**消费"这次关窗是不是我们自己为了隐藏字幕做的"标记，再谈别的判断 ——
+  // 标记必须在这里就摘掉（delete），绝不能留到下一次真正由用户点的 ✕ 上，
+  // 否则那次"关窗即停"会被误判成隐藏，会话永远不收敛。
+  const hiddenByUs = hiddenFloatingWinIds.delete(closedWinId);
   // 坑：本事件也会唤醒冷启动的 SW，那时 floatingWinId/sessionSource/pipelineStatus
   // 全是初值（null/'tab'/'Stopped'），直接比对会把"关悬浮窗"当成无关窗口而漏掉清理，
   // 于是 offscreen 继续空转采集（system/mic 会话已没有显示端）。与 handleCapturedTabClosed
@@ -1368,6 +1601,15 @@ async function handleFloatingClosed(closedWinId: number) {
         status = sess.status || status;
       }
     } catch { /* storage 异常时退化为纯内存判断 */ }
+  }
+  if (hiddenByUs && (winId == null || winId === closedWinId)) {
+    // 只是"把字幕藏起来"：回收窗口引用/镜像，会话（offscreen 采集与识别）必须继续跑。
+    // 不再看 source/status —— 那套判据的语义是"用户关掉了唯一显示端"，与这里无关。
+    floatingWinId = null;
+    floatingPort = null;
+    persistFloatingWin();
+    console.log('[TM BG] 悬浮字幕窗因隐藏字幕而关闭，会话继续');
+    return;
   }
   if (closedWinId !== winId) return;
   floatingWinId = null;

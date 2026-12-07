@@ -94,11 +94,13 @@ export function formatTime(t: number): string {
     `${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
 
-const LEVEL_TAG: Record<LogLevel, string> = { info: 'INFO ', warn: 'WARN ', error: 'ERROR' };
+const LEVEL_TAG: Record<string, string> = { info: 'INFO ', warn: 'WARN ', error: 'ERROR' };
 
 /** 一行一条：`12:34:56.789 ERROR [helper] 消息`（复制出去能直接贴进 issue）。 */
 export function formatEntry(entry: LogEntry): string {
-  return `${formatTime(entry.t)} ${LEVEL_TAG[entry.level]} [${entry.source}] ${entry.message}`;
+  // 未知级别（宿主回播/将来新增的级别）必须降级成 DEBUG，而不是把 `undefined` 写进
+  // 用户要复制粘贴到 issue 的那份文本里。
+  return `${formatTime(entry.t)} ${LEVEL_TAG[entry.level] || 'DEBUG'} [${entry.source}] ${entry.message}`;
 }
 
 export function createLogBuffer(limit: number = DEFAULT_LIMIT): LogBuffer {

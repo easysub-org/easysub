@@ -101,7 +101,14 @@ function buildChecks(family: CompatReport['family'], major: number): CompatCheck
   }
   if (!IS_EXTENSION) {
     // 跨源隔离 = COOP/COEP 响应头真的下发了（静态托管最常漏的配置）；扩展页豁免该限制
-    add('Isolated', 'important', !!window.crossOriginIsolated);
+    // （chrome-extension:// 页面的 crossOriginIsolated 恒为 true，这条只在 Web 版求值）。
+    // 为什么是 blocker 而不是 important：没隔离就没有 SharedArrayBuffer，sherpa 的
+    // pthreads wasm 连初始化都会抛 DataCloneError —— 面板侧点「开始」会直接中止
+    // （panel.ts 的 preloadNeedIsolation 门卫），**任何会话都跑不起来**。按 important 只扣
+    // 15 分（70/100）会落进「中档可用」的结论，与事实矛盾。首访未隔离时 coi-serviceworker
+    // 会自动刷新打断弹窗，且「已看过」只在用户点「知道了」时才落盘，所以这里的 0 分不会
+    // 污染后续记忆。
+    add('Isolated', 'blocker', !!window.crossOriginIsolated);
     add('Secure', 'important', !!window.isSecureContext);
     // 字幕浮窗的主通道（无它退化为单窗兜底，能用但多窗口能力打折）→ 建议档
     add('Channel', 'advice', typeof BroadcastChannel === 'function');

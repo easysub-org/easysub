@@ -15,6 +15,16 @@ const {
 // 连 localStorage 都不需要存在。
 let fakeStore = {};
 
+// 坑（Q4，--test-isolation=none）：所有测试文件共享**同一个进程与模块缓存**，而 platform.ts
+// 就是同一个模块实例 —— 永久改写 platform.storage 会让后面跑的测试文件用上这套内存假实现
+// （随机顺序下尤其明显）。先存原方法，本文件跑完必须还原。
+const realStorage = { get: platform.storage.get, set: platform.storage.set, remove: platform.storage.remove };
+test.after(() => {
+  platform.storage.get = realStorage.get;
+  platform.storage.set = realStorage.set;
+  platform.storage.remove = realStorage.remove;
+});
+
 function installFakeStorage() {
   fakeStore = {};
   platform.storage.get = async (keys) => {

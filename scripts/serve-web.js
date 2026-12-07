@@ -118,6 +118,18 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
+// 坑：listen 失败（端口被别人占着 / 无权限绑定）走的是 'error' 事件；没有监听器时
+// Node 直接抛未捕获异常栈，用户只看到一段 EADDRINUSE，不知道"换个端口"就是解决手段
+// （README 里 `npm run serve:web 8322` 正是这么用的）。必须打印可执行的提示再退出。
+server.on('error', (e) => {
+  if (e && e.code === 'EADDRINUSE') {
+    console.error(`端口 ${PORT} 已被占用，换一个：npm run serve:web 8322（或任意其它端口）`);
+  } else {
+    console.error(`启动预览服务失败：${(e && e.message) || e}`);
+  }
+  process.exit(1);
+});
+
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`易字幕 Web 版预览： http://127.0.0.1:${PORT}/`);
   console.log('（已下发 COOP/COEP，页面处于跨源隔离，语音识别可直接启动）');

@@ -27,7 +27,14 @@ class FakeWebSocket {
   fireClose() { this.onclose?.(); }
 }
 
+// 坑（Q4，--test-isolation=none）：全局是跨测试文件共享的，文件跑完必须还原真实 WebSocket，
+// 否则同进程里后面的测试（以及随机顺序下的任意文件）会拿到这个假实现。
+const realWebSocket = globalThis.WebSocket;
 globalThis.WebSocket = FakeWebSocket;
+test.after(() => {
+  if (realWebSocket === undefined) delete globalThis.WebSocket;
+  else globalThis.WebSocket = realWebSocket;
+});
 
 const { HelperSource } = await import('../src/helper.ts');
 

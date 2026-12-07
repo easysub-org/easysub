@@ -58,5 +58,15 @@
     }
     .overlay-notice.error { background: rgba(153, 27, 27, .9); }
 
+    /* —— 置顶后原窗的说明（仅纯 Web 版用）——
+       置顶时 pipRoot（叠层 + 工具条）整壳搬进画中画文档，本窗只剩 body 的深色底：
+       不写一行说明，桌面上就是一块纯黑空窗（台账 U2）。 */
+    .pip-host-hint {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      padding: 12px 14px; text-align: center; pointer-events: none;
+      font: 500 12px/1.5 system-ui, -apple-system, sans-serif;
+      color: rgba(255, 255, 255, 0.72);
+    }
+
     [hidden] { display: none !important; }
   

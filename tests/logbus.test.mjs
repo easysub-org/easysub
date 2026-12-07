@@ -77,10 +77,18 @@ test('时间格式固定宽度（日志能对齐看）', () => {
   assert.equal(formatTime(new Date(2026, 9, 12, 9, 5, 3, 7).getTime()), '09:05:03.007');
 });
 
-test('formatEntry 对未知级别也安全', () => {
-  // @ts-expect-error 故意传非法级别，验证不会崩
-  const line = formatEntry({ t: 0, level: 'debug', source: 'x', message: 'm' });
-  assert.ok(line.includes('undefined') || line.includes('debug'), line);
+test('formatEntry 对未知级别降级成 DEBUG（绝不把 undefined 写进可复制的日志）', () => {
+  // 旧断言是 `includes('undefined') || includes('debug')` —— 左边恰好就是**出 bug 时的输出**，
+  // 于是"正确降级"和"渲染成 undefined"都能通过（恒真断言）。这里钉具体形态。
+  const at = new Date(2026, 9, 12, 0, 0, 0, 0).getTime();
+  // @ts-expect-error 故意传非法级别（宿主回播/将来新增的级别都可能出现）
+  const line = formatEntry({ t: at, level: 'debug', source: 'x', message: 'm' });
+  assert.ok(!line.includes('undefined'), `日志里不能出现 undefined: ${line}`);
+  assert.match(line, /^\d\d:\d\d:\d\d\.\d{3} DEBUG \[x\] m$/);
+  assert.equal(line, '00:00:00.000 DEBUG [x] m');
+  // 正常级别的标记不能被动到（对齐宽度也一样：INFO 后面补一个空格）
+  assert.equal(formatEntry({ t: at, level: 'info', source: 'x', message: 'm' }), '00:00:00.000 INFO  [x] m');
+  assert.equal(formatEntry({ t: at, level: 'error', source: 'x', message: 'm' }), '00:00:00.000 ERROR [x] m');
 });
 
 // —— 去重（独立审查 B1 的守门测试）——

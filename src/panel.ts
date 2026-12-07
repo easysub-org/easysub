@@ -17,6 +17,7 @@ import { getLang, setLang, tSync } from './i18n';
 import {
   storage, sendToHost, onMessageFromHost, getActiveTabId,
   hasBundledResource, probeBundledResource, IS_EXTENSION, HAS_TAB_SOURCE, HAS_PAGE_SOURCE, DEFAULT_AUDIO_SOURCE,
+  loadTranslateApiKey, saveTranslateApiKey, MIC_GRANTED_KEY,
 } from './platform';
 import { listModelKeys, saveModelFilesAtomic, saveModelBlob, getModelFile } from './model-db';
 import { TRANSCRIPT_MAX, clearTranscript } from './transcript-store';
@@ -139,19 +140,67 @@ const unsupClose = $('unsupClose') as HTMLButtonElement;
 const micErrModal = $('micErrModal') as HTMLDivElement;
 const micErrBodyEl = $('micErrBody');
 const micErrOk = $('micErrOk') as HTMLButtonElement;
+const micErrGrant = $opt('micErrGrant') as HTMLButtonElement | null;
+const micErrGrantLabel = $opt('micErrGrantLabel');
 let micErrBody = '';
+//: 本次失败是否值得引导去授权页（只有"权限被拒"才有意义；无设备/被占用时去了也没用）
+let micErrGrantable = false;
+//: `micGranted` 从没为 true → 授权页是首选动作（按钮置为主按钮并抢焦点）。
+//: 已经成功授权过（后来又被撤销/系统层面禁用）→ 按钮仍给，但不抢主位。
+let micErrGrantPrimary = false;
 function fillMicErrorModalText() {
   $('micErrTitleEl').textContent = tSync(currentLang, 'micErrTitle');
   micErrBodyEl.textContent = micErrBody;
   micErrOk.textContent = tSync(currentLang, 'unsupGotIt');
+  // 台账 S3：permission.html 之前没有任何入口，「打开授权页」就在这里接上。
+  // Web 版没有这个页面（它的授权入口是浏览器地址栏图标），所以恒隐藏。
+  if (micErrGrantLabel) micErrGrantLabel.textContent = tSync(currentLang, 'micGrantOpen');
+  if (micErrGrant) {
+    micErrGrant.hidden = !(IS_EXTENSION && micErrGrantable);
+    micErrGrant.classList.toggle('primary', micErrGrantPrimary);
+  }
+  micErrOk.classList.toggle('primary', !(IS_EXTENSION && micErrGrantable && micErrGrantPrimary));
 }
-function showMicErrorModal(body: string) {
+function showMicErrorModal(body: string, opts?: { grantable?: boolean; grantPrimary?: boolean }) {
   micErrBody = body;
+  micErrGrantable = opts?.grantable === true;
+  micErrGrantPrimary = opts?.grantPrimary === true;
   fillMicErrorModalText();
   micErrModal.hidden = false;
-  micErrOk.focus();
+  // 引导授权是首选动作时把焦点给它：用户按回车就能去授权（读屏也会先读到它）
+  if (IS_EXTENSION && micErrGrantable && micErrGrantPrimary && micErrGrant) micErrGrant.focus();
+  else micErrOk.focus();
+}
+/**
+ * 麦克风失败的统一入口（台账 S3）：按"消息是不是权限被拒"决定要不要给「打开授权页」，
+ * 并按 `micGranted` 决定它是不是首选动作。
+ * 为什么要靠文案判断而不是 DOMException 名：扩展侧的 ERROR 只带合成后的文案
+ * （background.ts 的 MIC_RESULT 分支），名没有随消息上来；Web 版则走 micErrorText，
+ * 两种来源都以 `micDenied` 这句开头，比对前缀即可，不需要改宿主协议。
+ */
+async function showMicErrorModalFor(body: string) {
+  const denied = ['zh_CN', 'en'].some((lang) => {
+    const head = tSync(lang, 'micDenied');
+    return !!head && body.startsWith(head);
+  });
+  let granted = false;
+  if (IS_EXTENSION && denied) {
+    try {
+      const r = await storage.get(MIC_GRANTED_KEY);
+      granted = r?.[MIC_GRANTED_KEY] === true;
+    } catch { /* 读不到按"没授权过"处理（更倾向于给出去授权这条出路） */ }
+  }
+  showMicErrorModal(body, { grantable: denied, grantPrimary: !granted });
 }
 micErrOk.onclick = () => { micErrModal.hidden = true; };
+micErrGrant?.addEventListener('click', () => {
+  micErrModal.hidden = true;
+  // 扩展页才有 runtime.getURL；点了就新开一个标签页（报告里已注明 Web 版无此入口）。
+  // 两个 try/catch：Web 版 chrome 整个不存在（ReferenceError），扩展版 tabs.create 可能 reject。
+  try {
+    void chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') }).catch(() => {});
+  } catch { /* 权限/API 不可用：保持模态已关闭，用户仍可手动重试 */ }
+});
 micErrModal.onclick = (e) => { if (e.target === micErrModal) micErrModal.hidden = true; };
 
 // —— 桌面助手·配对（两端共用）——
@@ -417,7 +466,14 @@ const UA = navigator.userAgent;
 const PLATFORM_HAS_SYSTEM_AUDIO =
   /Windows|CrOS|Chromium OS/i.test(UA) ||
   (/Mac OS X|Macintosh/i.test(UA) && Number(UA.match(/Chrome\/(\d+)/)?.[1] ?? 0) >= 141);
-const SYSTEM_AUDIO_SUPPORTED = IS_EXTENSION ? PLATFORM_HAS_SYSTEM_AUDIO : true;
+// 台账 W1：Web 版**按能力**判定，而不是恒 true。
+// 安卓 Chrome / Firefox 等根本没有 navigator.mediaDevices.getDisplayMedia，恒 true 会让
+// 点「开始」直接抛一个未翻译的 TypeError（用户完全不知道发生了什么）。能力存在时仍保持
+// "不按平台限制"（Linux/桌面 Chrome 可通过"共享标签页 + 标签页音频"拿到声音）；
+// 能力不存在则落进既有的 sysAudioUnsupported 模态 + 一键改用麦克风路径。
+const SYSTEM_AUDIO_SUPPORTED = IS_EXTENSION
+  ? PLATFORM_HAS_SYSTEM_AUDIO
+  : typeof navigator.mediaDevices?.getDisplayMedia === 'function';
 // 麦克风音源不做设备下拉：首次启动时 Chrome 的授权弹窗自带设备选择，
 // 且浏览器会记住所选设备，后续不指定 deviceId 即沿用——无需在扩展里重复这套 UI。
 const chkOverlay = $('chkOverlay') as HTMLInputElement;
@@ -515,6 +571,9 @@ requestAnimationFrame(() => {
 
 async function applyLang() {
   currentLang = await getLang();
+  // 台账 C5：<html lang> 静态写的是 zh-CN，切到英文后读屏/浏览器翻译仍按中文处理。
+  // 文档语言必须跟着实际语言走（只支持 zh_CN / en 两种）。
+  document.documentElement.lang = currentLang === 'zh_CN' ? 'zh-CN' : 'en';
   // 语言切换要实时扇出到显示端（页内叠层 / 悬浮字幕窗）：它们只在创建时读一次语言，
   // 不通知的话状态文案、回看空态、延迟提示、按钮 title 会一直停在旧语言。
   sendToHost({ type: 'FORWARD_TO_CONTENT', payload: { type: 'SET_LANG', lang: currentLang } }).catch(() => {});
@@ -581,6 +640,9 @@ async function applyLang() {
   $('resetEndpointLabel').textContent = tr('resetEndpoint');
   // —— 历史检索 + 新功能开关（文案随语言切换实时刷新）——
   searchInput.setAttribute('placeholder', tr('searchPlaceholder'));
+  // 台账 C5：搜索框此前只有 placeholder、没有可读标签；placeholder 不是无障碍名称，
+  // 读屏只报"编辑框"。aria-label 必须随语言刷新。
+  searchInput.setAttribute('aria-label', tr('searchPlaceholder'));
   // 坑（t32）：清除按钮的 aria-label 此前是 HTML 静态中文，英文界面读屏仍报中文——补刷新
   $('btnSearchClear').setAttribute('aria-label', tr('clearSearch'));
   $('showLookback').textContent = tr('showLookback');
@@ -745,7 +807,12 @@ async function loadPrefs() {
   applyTranslateSource(prefs.translateSource === 'api' ? 'api' : 'builtin');
   ($opt('inpApiBase') as HTMLInputElement | null)!.value = String(prefs.translateApiBase ?? '');
   ($opt('inpApiModel') as HTMLInputElement | null)!.value = String(prefs.translateApiModel ?? '');
-  ($opt('inpApiKey') as HTMLInputElement | null)!.value = String(prefs.translateApiKey ?? '');
+  // 台账 S2：Key 已迁到独立存储键（平台层统一读写）—— 这里必须 await，因为首次升级要把
+  // 旧位置（prefs.translateApiKey）的值搬过去；不等的话输入框会空一格，看着像"Key 丢了"。
+  ($opt('inpApiKey') as HTMLInputElement | null)!.value = await loadTranslateApiKey(prefs);
+  updateClearKeyButton();
+  // 迁移收尾：Web 版把旧位置的字段从偏好包里摘掉（扩展版保留镜像，见 dropLegacyApiKey）
+  dropLegacyApiKey();
   ($opt('inpApiReasoning') as HTMLInputElement | null)!.value = String(prefs.translateApiReasoning ?? '');
   ($opt('inpApiHeaders') as HTMLTextAreaElement | null)!.value = String(prefs.translateApiHeaders ?? '');
   ($opt('inpApiBody') as HTMLTextAreaElement | null)!.value = String(prefs.translateApiBody ?? '');
@@ -780,6 +847,38 @@ function savePrefs(partial: Record<string, any>) {
   }).catch(() => {});
 }
 
+/**
+ * 迁移收尾（台账 S2）：把 API Key 从偏好整包里摘掉（savePrefs 只能合并、删不掉字段，
+ * 所以这里单独走同一条串行链改写整包，避免与并发合并互相覆盖）。
+ *
+ * `force=false`（默认）时**只在 Web 版做**：扩展版的 background.ts:1238
+ *（`initMsg.translationApi = apiSettingsFromPrefs(prefs)`）与 translate-api.ts 的
+ * `apiSettingsFromPrefs` 仍只从偏好包读 Key，那两处不在本次改动范围；真删掉会让
+ * "扩展版 + 自定义 API"静默失效（Key 变空 → 401）。等它们改成读 `loadTranslateApiKey()`
+ * 之后，`saveTranslateApiSettings` 里的镜像也可以一起去掉。
+ *
+ * `force=true`（用户点「清除密钥」）时扩展版也删：既然用户要求清掉，就不能留一份镜像
+ * 让 background 在下一场会话把旧 Key 再发出去。
+ */
+function dropLegacyApiKey(force = false) {
+  if (IS_EXTENSION && !force) return;
+  prefsChain = prefsChain.then(async () => {
+    const r = await storage.get(PREFS_KEY);
+    const prev = { ...((r[PREFS_KEY] as any) || {}) };
+    if (!('translateApiKey' in prev)) return;       // 没有就什么都不写（幂等）
+    delete prev.translateApiKey;
+    await storage.set({ [PREFS_KEY]: prev });
+  }).catch(() => {});
+}
+
+/** 「清除密钥」按钮只在输入框有值时出现（空值没什么可清的）。 */
+function updateClearKeyButton(): void {
+  const btn = $opt('btnClearApiKey');
+  if (!btn) return;
+  const input = $opt('inpApiKey') as HTMLInputElement | null;
+  (btn as HTMLButtonElement).hidden = !(input && input.value.trim());
+}
+
 // mic 音源（仅扩展端）：浮窗同时是麦克风采集端，隐藏浮窗=采集端也消失，所以
 // 「显示字幕」在 mic 下必须锁定为开，并明确告知用户；切回其它音源时恢复用户原选择，
 // 不篡改 tmspeech_prefs.overlayVisible。Web 版麦克风在面板页采集，不受此限制。
@@ -807,7 +906,11 @@ function updateSourceHint() {
   syncOverlayToggleForSource();
   // 宿主覆盖优先（Web 版系统音频的说明与扩展不同）
   const src = selSource.value as AudioSourceId;
-  const overridden = hostHooks()?.sourceHint?.(src, currentLang);
+  // 台账 W1：Web 宿主的 system 文案是按"有 getDisplayMedia"写的；真缺这个 API 时必须让位
+  // 给下面按能力判定的"当前设备不支持"提示，否则用户看到的是"点开始后会弹选择器"。
+  const overridden = src === 'system' && !SYSTEM_AUDIO_SUPPORTED
+    ? undefined
+    : hostHooks()?.sourceHint?.(src, currentLang);
   if (overridden !== undefined) {
     sourceHintEl.textContent = overridden;
     sourceHintEl.hidden = !overridden;
@@ -1747,7 +1850,28 @@ selSource.onchange = () => {
 // 中途的 modelPending 早退**刻意保留**它：用户已确认过，下完模型点引导卡上的
 // 「开始识别」应当直接弹屏幕选择器，而不是再被问一遍。
 let pickConfirmPassed = false;
+
+// 重入保护（台账 U3）：从点「开始」到 setStatus('Running') 之间隔着多个 await
+// （宿主 prepareStart、ensureAsrModel、getActiveTabId…），这段时间 btnStart 仍可点。
+// 连点会跑出两条并发的启动链路（重复预取音频、重复 START、偶发状态互相覆盖），
+// 所以入口处就立一道闸，并用 finally 保证每条早退/异常路径都撤闸。
+let starting = false;
 async function doStart(): Promise<void> {
+  if (starting) return;
+  starting = true;
+  btnStart.disabled = true;   // 受理期间先置灰；Running/Stopped 的最终态由 setStatus 决定
+  try {
+    await doStartCore();
+  } finally {
+    starting = false;
+    // 坑：早退路径未必走到 setStatus（如 system 音源的选择器确认框、不支持平台），
+    // 只复位开关会让按钮永远禁用。这里按与 setStatus 相同的判据恢复可用态，
+    // 绝不在 Running 态把按钮错误启用。
+    btnStart.disabled = unsupportedExtensionHost || lastStatus === 'Running';
+  }
+}
+
+async function doStartCore(): Promise<void> {
   // 手机/平板扩展平台：没有 tabCapture/offscreen，点开始必然失败（且报错看不懂）。
   // 直接给一句可执行的说明（状态栏 + 日志），不再往下走。
   if (unsupportedExtensionHost) {
@@ -1801,6 +1925,18 @@ async function doStart(): Promise<void> {
   if (pendingSource === 'system' && SYSTEM_AUDIO_SUPPORTED && !pickConfirmPassed) {
     sysPickContinuation = () => { pickConfirmPassed = true; void doStart(); };
     showSysPickModal();
+    return;
+  }
+  // 台账 W1：Web 版真缺 getDisplayMedia 时，必须在宿主预取音频（prepareStart）**之前**拦下。
+  // prepareStart 里会直接调 getDisplayMedia 抛未翻译的 TypeError；而下方按能力判定的
+  // "不支持系统音频"模态排在 prepareStart 之后，用户只会先看到一句英文异常。
+  // 扩展侧仍走原有时序（先把模型/选择器等问题讲完，再由下方门卫拦），行为不变。
+  if (!IS_EXTENSION && pendingSource === 'system' && !SYSTEM_AUDIO_SUPPORTED) {
+    pickConfirmPassed = false;
+    setStatus('Stopped');
+    log(tSync(currentLang, 'sysAudioUnsupported'));
+    updateSourceHint();
+    showUnsupportedModal();
     return;
   }
   // 加载反馈**从这里就亮起**，早于任何加载/探测动作（用户实测「卡住直到启动、没有任何提示」）。
@@ -2237,7 +2373,9 @@ chkOverlay.onchange = () => {
 
 chkPunct.onchange = () => {
   const val = chkPunct.checked;
-  storage.set({ tmspeech_use_punct: val });
+  // Web 版 localStorage 写失败现在会 reject（见 platform.ts U8）：这里只影响"记住开关"，
+  // 不能变成未处理的 rejection 打断后续 SET_PUNCT
+  storage.set({ tmspeech_use_punct: val }).catch(() => {});
   sendToHost({ type: 'SET_PUNCT', enabled: val }).catch(() => {});
 };
 
@@ -2253,7 +2391,8 @@ btnLock.onclick = () => {
 
 btnLang.onclick = async () => {
   const newLang = currentLang === 'zh_CN' ? 'en' : 'zh_CN';
-  await setLang(newLang);
+  // 语言记忆写失败（Web 隐私模式/配额）不该让界面停在旧语言：切换本身仍要生效
+  await setLang(newLang).catch(() => {});
   await applyLang();
 };
 
@@ -2447,6 +2586,21 @@ fontSizeSlider.oninput = () => {
   savePrefs({ fontSize: size });
 };
 
+/** 悬浮字幕窗的 A+/A− 改了字号后，把面板滑块与读数对齐（台账 U1）。
+ *  更新逻辑只此一份：Web 版由 web/panel.ts 的跨窗口通道回调直接调用；
+ *  扩展版由本页 onMessageFromHost 的 SET_FONT_SIZE 分支处理。
+ *  注意：扩展侧要生效还依赖 bg 把 SET_FONT_SIZE 也转给 popup（当前 bg 只发显示端，
+ *  不在本任务可改范围内），否则面板重开后由 loadPrefs 读回、打开期间滑块仍会滞后。 */
+export function syncFontSizeFromHost(size: number): void {
+  if (!Number.isFinite(size)) return;
+  const v = Math.round(Math.min(72, Math.max(18, size)));
+  // 用户正在拖这根滑块时不抢：它自己会写回偏好，外部值只会让滑块倒跳
+  if (document.activeElement === fontSizeSlider) return;
+  fontSizeSlider.value = String(v);
+  fontSizeLabel.textContent = String(v);
+  updateRangeFill(fontSizeSlider);
+}
+
 // —— 滑杆填充：已选区间染 accent 色，仅 init/input 时重算，无定时器/无轮询 ——
 function updateRangeFill(el: HTMLInputElement) {
   const min = parseFloat(el.min) || 0;
@@ -2577,15 +2731,23 @@ function syncApiOriginRule(): void {
 /** 持久化 API 表单 + 让运行中的会话当场生效（含"改了来源/模型名不用重启"）。 */
 function saveTranslateApiSettings() {
   const api = translateApiFromUi();
+  // 台账 S2：Key 走**独立存储键**（凭据不再混进"普通偏好整包"，可单独清除）。
+  void saveTranslateApiKey(api.key);
   savePrefs({
     translateSource: api.source,
     translateApiBase: ($opt('inpApiBase') as HTMLInputElement | null)?.value ?? '',
     translateApiModel: api.model,
-    translateApiKey: api.key,
     translateApiReasoning: api.reasoning,
     translateApiHeaders: api.headersText,
     translateApiBody: api.bodyText,
+    // 扩展版仍保留镜像：background.ts:1238 的 `apiSettingsFromPrefs(prefs)`（INIT 组装）
+    // 还只从偏好包读 Key，不在本次可改范围；删掉这一行 = 扩展版自定义 API 静默变 401。
+    // Web 版没有这层依赖（宿主读取已改为 loadTranslateApiKey），所以那里不写旧字段，
+    // 并在下面把历史遗留的 translateApiKey 从偏好包里摘掉。
+    ...(IS_EXTENSION ? { translateApiKey: api.key } : null),
   });
+  dropLegacyApiKey();
+  updateClearKeyButton();
   syncApiOriginRule();
   updateTranslateUi();
   pushTranslateLive();
@@ -2595,10 +2757,14 @@ function saveTranslateApiSettings() {
 function applyTranslateApiLang(): void {
   const tr = (k: string) => tSync(currentLang, k);  for (const [id, key] of [['lbApiBase', 'lbApiBase'], ['lbApiModel', 'lbApiModel'],
                            ['lbApiKey', 'lbApiKey'], ['lbApiReasoning', 'lbApiReasoning'],
-                           ['lbApiHeaders', 'lbApiHeaders'], ['lbApiBody', 'lbApiBody']] as const) {
+                           ['lbApiHeaders', 'lbApiHeaders'], ['lbApiBody', 'lbApiBody'],
+                           ['clearApiKeyLabel', 'tapiClearKey']] as const) {
     const el = $opt(id);
     if (el) el.textContent = tr(key);
   }
+  // 清除按钮是纯图标外的文字按钮：读屏/悬停都要有名字，随语言刷新
+  const clearBtn = $opt('btnClearApiKey');
+  if (clearBtn) clearBtn.setAttribute('aria-label', tr('tapiClearKey'));
   const note = $opt('tapiNote');
   if (note) note.textContent = tr('tapiNote');
   const tip = $opt('helpTipTranslateApi');
@@ -2624,6 +2790,19 @@ function wireTranslateApi(): void {
   for (const id of ['inpApiBase', 'inpApiModel', 'inpApiKey', 'inpApiReasoning', 'inpApiHeaders', 'inpApiBody']) {
     $opt(id)?.addEventListener('change', saveTranslateApiSettings);
   }
+  // 边打字边决定「清除密钥」按钮要不要出现（change 只在失焦时触发，按钮会显得迟钝）
+  $opt('inpApiKey')?.addEventListener('input', updateClearKeyButton);
+  // 台账 S2：Key 单独存储，所以需要独立的清除入口。
+  // 清掉三处：输入框、独立键、以及（Web 版）历史遗留的偏好字段；并让运行中的会话立刻改用空密钥。
+  $opt('btnClearApiKey')?.addEventListener('click', () => {
+    const input = $opt('inpApiKey') as HTMLInputElement | null;
+    if (input) input.value = '';
+    void saveTranslateApiKey('');
+    dropLegacyApiKey(true);      // 用户要求清除：扩展版的偏好镜像也要一起删
+    updateClearKeyButton();
+    log(tSync(currentLang, 'tapiKeyCleared'), false);
+    pushTranslateLive();
+  });
   applyTranslateApiLang();
 }
 
@@ -2722,12 +2901,25 @@ function activeTranslateTiming(): 'stream' | 'final' {
 }
 
 let translateTesting = false;
-let translateTestCancelled = false;
+// 代次令牌：取消后立刻重开一次测试时，旧测试的 Promise 可能随后才落地。
+// 单靠布尔取消标记会被"新测试复位它"绕过 —— 旧结果既能清掉新测试的进行态，
+// 又会把 A 的译文写进状态行（B 明明还在跑）。只认"发起时抓到的那一代"。
+let translateTestToken = 0;
+// 最终兜底超时（台账 C4）：bg 侧现在每条路径都会结算，但消息通道本身丢包
+// （SW 被回收、端口静默、宿主 handler 卡死）时 Promise 会永远 pending——按钮卡在
+// 「取消测试」、状态行永远停在「正在测试」。超时按失败处理并复位，代次令牌保证
+// 这个超时不会误伤取消后新开的那一轮测试。
+const TRANSLATE_TEST_TIMEOUT_MS = 70_000;
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  return Promise.race([p, timeout]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+}
 
 btnTestTranslate.onclick = async () => {
   if (translateTesting) {
     // 二次点击 = 取消：终止测试 worker（若为测试临时创建的），释放 CPU
-    translateTestCancelled = true;
+    translateTestToken++;
     sendToHost({ type: 'TRANSLATE_TEST_CANCEL' }).catch(() => {});
     translateTesting = false;
     $('testTranslateLabel').textContent = tSync(currentLang, 'testTranslate');
@@ -2735,22 +2927,23 @@ btnTestTranslate.onclick = async () => {
     return;
   }
   translateTesting = true;
-  translateTestCancelled = false;
+  const token = ++translateTestToken;
   const dir = activeTranslateDir();
   const sample = dir === 'en-zh' ? 'Hello world!' : '你好，世界！';
   $('testTranslateLabel').textContent = tSync(currentLang, 'translateTestCancel');
   translateStatus.textContent = tSync(currentLang, 'translateTesting');
   let r: any = null;
   try {
-    r = await sendToHost({
+    r = await withTimeout(sendToHost({
       type: 'TRANSLATE_TEST', text: sample, direction: dir,
       // 盲审 minor：测试必须用**表单当前值**。以前只让宿主去读已保存偏好，而 savePrefs 是异步
       // promise 链 —— 改完地址立刻点测试很可能测到旧配置，还会把会话的实时配置覆盖回旧的。
       api: translateApiFromUi(),
-    });
+    }), TRANSLATE_TEST_TIMEOUT_MS);
   } catch { r = null; }
+  // 这一代已被取消或被更新的测试取代：什么都不写，交给当前那一次负责收尾
+  if (token !== translateTestToken) return;
   translateTesting = false;
-  if (translateTestCancelled) return;
   $('testTranslateLabel').textContent = tSync(currentLang, 'testTranslate');
   if (!r || typeof r.ok !== 'boolean') {
     translateStatus.textContent = tSync(currentLang, 'translateTestFail');
@@ -2937,14 +3130,20 @@ onMessageFromHost((msg) => {
       // 一次 errorPrefix，这里再套一次就变成"错误：错误：…"。所以先看是否已带前缀。
       const raw = String(msg.message ?? '');
       log(withErrorPrefix(raw), false);
-      // 麦克风启动失败升级为模态：授权框没出现就闪退时，这是用户唯一读得到原因的地方
-      if (msg.micFailure) showMicErrorModal(String(msg.message || ''));
+      // 麦克风启动失败升级为模态：授权框没出现就闪退时，这是用户唯一读得到原因的地方。
+      // 台账 S3：权限被拒时模态里还会给出「打开授权页」入口（见 showMicErrorModalFor）。
+      if (msg.micFailure) void showMicErrorModalFor(String(msg.message || ''));
       setStatus('Stopped');
       break;
     }
     case 'LOCK_CHANGED':
       locked = msg.locked;
       updateLockUI();
+      break;
+    case 'SET_FONT_SIZE':
+      // 浮窗 A+/A− 的字号回流（台账 U1）。Web 侧由 web/panel.ts 的通道回调直接调用
+      // syncFontSizeFromHost；扩展侧若宿主把这条也广播到 popup，则走这里同一份逻辑。
+      syncFontSizeFromHost(Number(msg.fontSize));
       break;
   }
 });

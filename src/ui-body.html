@@ -256,6 +256,9 @@
       <div class="row tapi-row">
         <label for="inpApiKey" id="lbApiKey"></label>
         <input type="password" id="inpApiKey" class="tapi-input" spellcheck="false" autocomplete="off">
+        <!-- 台账 S2：Key 单独存（不再混进 tmspeech_prefs），所以给一个独立的清除入口；
+             有值时才显示（panel.ts 的 updateClearKeyButton 维护） -->
+        <button type="button" id="btnClearApiKey" class="icon-btn" hidden><span id="clearApiKeyLabel"></span></button>
       </div>
       <div class="row tapi-row">
         <label for="inpApiReasoning" id="lbApiReasoning"></label>
@@ -632,6 +635,10 @@
       </div>
       <p class="unsup-body" id="micErrBody"></p>
       <div class="unsup-actions">
+        <!-- 台账 S3：「去授权」入口。permission.html 早就写好却没有任何入口，
+             于是"曾经点过阻止"的用户在扩展里无路可走（授权框不会再弹）。
+             仅扩展版显示（Web 版没有该页，浏览器地址栏图标才是它的授权入口）。 -->
+        <button type="button" class="unsup-btn" id="micErrGrant" hidden><span id="micErrGrantLabel"></span></button>
         <button type="button" class="unsup-btn primary" id="micErrOk"></button>
       </div>
     </div>

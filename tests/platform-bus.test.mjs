@@ -110,10 +110,79 @@ test('handler 返回 rejected Promise → 通道仍要被妥善收尾（送出 u
   assert.deepEqual(responses, [undefined], '失败应收尾成 undefined 回包，别让面板一直 await');
 });
 
-test('Web 分支：sendToHost 走同页 dispatch，Promise handler 也能拿到值', async () => {
-  // 这条守的是"两个宿主行为一致"：Web 版 dispatch 直接返回 handler 的返回值，
-  // 若宿主 handler 是 async，sendToHost 会得到一个 Promise 的 Promise —— 但 await 之后仍是值。
-  // 这里用 emitToPanel 之外的同步路径验证 dispatch 的"第一个非 undefined 即应答"语义。
+test('扩展分支：sendToHost 的应答原样透传（sendMessage 返回 undefined 不抛）', async () => {
+  // 注意：这条**不是** Web 分支（IS_EXTENSION=true，走的是 chrome.runtime.sendMessage）。
+  // 以前它的用例名写着"Web 分支"，实际测的是扩展分支 —— 假测试，故改名。
   const got = await platform.sendToHost({ type: 'NOBODY_LISTENS' });
   assert.equal(got, undefined, '扩展分支下 sendMessage 返回 undefined 也不该抛');
+});
+
+test('Web 分支（独立模块实例）：sendToHost → onHostMessage、emitToPanel → 面板侧，两边互不串', async (t) => {
+  // IS_EXTENSION 是**模块求值期**常量，所以 Web 分支必须另取一份实例：求值时 globalThis.chrome
+  // 必须不存在。测完立刻把 chrome 还回去，同文件后面的扩展用例（以及别的测试文件）还得用。
+  const savedChrome = globalThis.chrome;
+  delete globalThis.chrome;
+  // 还原：原来是"没有 chrome"就删掉属性，不是留一个值为 undefined 的 chrome
+  t.after(() => {
+    if (savedChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = savedChrome;
+  });
+  const web = await import('../src/platform.ts?web');
+  assert.equal(web.IS_EXTENSION, false, '这条必须真的跑在 Web 分支上');
+
+  // dispatch 里的异常会 console.error（MV3/页面都不该因此崩），这里静音，别污染测试输出
+  const realError = console.error;
+  console.error = () => {};
+  t.after(() => { console.error = realError; });
+
+  const hostSeen = [];
+  const panelSeen = [];
+  web.onHostMessage((msg) => {
+    hostSeen.push(msg);
+    return msg?.type === 'GET_STATUS' ? { ok: true, running: true } : undefined;
+  });
+  web.onMessageFromHost((msg) => panelSeen.push(msg));
+
+  // ① sendToHost 命中 onHostMessage 注册的 handler，返回值即应答
+  assert.deepEqual(await web.sendToHost({ type: 'GET_STATUS' }), { ok: true, running: true });
+  // ② 面板侧收不到面板自己发出的请求（Web 同页收发靠两个列表隔离）
+  assert.equal(panelSeen.length, 0);
+  // ③ emitToPanel 只进 panelListeners，不进 hostListeners
+  web.emitToPanel({ type: 'STATUS' });
+  assert.deepEqual(panelSeen.map((m) => m.type), ['STATUS']);
+  assert.equal(hostSeen.length, 1, 'emitToPanel 不能落到宿主 handler 上（否则宿主会自己回自己）');
+  // ④ 某个 handler 抛异常 → dispatch 不炸，继续问下一个
+  web.onHostMessage(() => { throw new Error('boom'); });
+  web.onHostMessage((msg) => (msg?.type === 'AFTER_THROW' ? 'ok' : undefined));
+  assert.equal(await web.sendToHost({ type: 'AFTER_THROW' }), 'ok');
+  // ⑤ 没人认领 → undefined（调用方 await 得到 undefined，不抛）
+  assert.equal(await web.sendToHost({ type: 'NOBODY_LISTENS' }), undefined);
+  // ⑥ 没有任何 handler 能应答时 emitToPanel 也不该抛
+  assert.doesNotThrow(() => web.emitToPanel({ type: 'NOBODY' }));
+});
+
+// 台账 W2：静态托管的目录 URL 可能没有尾斜杠（GitHub Pages 的 /easysub）。
+// 直接拿它当 baseURI 解析相对路径会落到父目录（/wasm/），整页资源 404。
+// resolveBase 是 resolveUrl 里那段纯逻辑，单独导出以便在这里钉死。
+test('resolveBase：目录 URL 补尾斜杠，文件/根路径/已带斜杠都不重复补', () => {
+  const base = (p, u) => platform.resolveBase(p, u);
+  // 无扩展名、无尾斜杠 → 视作目录，补一个斜杠
+  assert.equal(base('/easysub', 'https://u.github.io/easysub'), 'https://u.github.io/easysub/');
+  // 已带尾斜杠 → 原样
+  assert.equal(base('/easysub/', 'https://u.github.io/easysub/'), 'https://u.github.io/easysub/');
+  // 根路径 → 原样（不能补成 //）
+  assert.equal(base('/', 'https://u.github.io/'), 'https://u.github.io/');
+  // 末段带扩展名 = 文件 → 原样（不能在 index.html 后补斜杠）
+  assert.equal(base('/easysub/index.html', 'https://u.github.io/easysub/index.html'),
+               'https://u.github.io/easysub/index.html');
+  // baseURI 带查询串/哈希：斜杠必须补在 pathname 末尾，不能补到查询串后面
+  assert.equal(base('/easysub', 'https://u.github.io/easysub?fresh=1#top'),
+               'https://u.github.io/easysub/');
+});
+
+test('★ resolveBase 修掉了「wasm/ 解析到父目录」的真实故障', () => {
+  const wrong = new URL('wasm/', 'https://u.github.io/easysub').href;
+  assert.equal(wrong, 'https://u.github.io/wasm/', '这是要防的旧行为（父目录）');
+  const fixed = new URL('wasm/', platform.resolveBase('/easysub', 'https://u.github.io/easysub')).href;
+  assert.equal(fixed, 'https://u.github.io/easysub/wasm/');
 });

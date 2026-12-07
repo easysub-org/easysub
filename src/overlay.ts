@@ -64,6 +64,10 @@ export class Overlay {
   private onNoticeDismiss: (() => void) | null = null;
 
   private overlay: HTMLDivElement | null = null;
+  /** fill 模式的字幕文字栈：把上一句/当前句/译文包进一个可收缩容器（台账 U4）。
+   *  没有它时 flex 居中的裁切会把首行与末行同时切掉；非 fill 模式下它只是普通块包裹。 */
+  private stackEl: HTMLDivElement | null = null;
+  private stackInner: HTMLDivElement | null = null;
   private prevEl: HTMLDivElement | null = null;
   private textEl: HTMLDivElement | null = null;
   private transEl: HTMLDivElement | null = null; // 实时翻译行（可选，位于当前句下方）
@@ -73,6 +77,8 @@ export class Overlay {
   private _showPrev = true;
   private _prevOpacity = 0.35;
   private _pendingText = '';
+  /** fill 模式：上一句按设置"应不应该显示"（与"因空间不足被临时隐藏"分开记）。 */
+  private _prevWantedShown = false;
   // 最近一次 SENTENCE_DONE 的句序号（offscreen 下发；0=尚未见到完成句）。
   // 当前句序号 = lastDoneSeq + 1，译文消息按序号路由到当前句行或上一句行。
   private lastDoneSeq = 0;
@@ -213,15 +219,48 @@ export class Overlay {
 
     this.prevEl = document.createElement('div');
     this.textEl = document.createElement('div');
+    // —— 文字栈（台账 U4）——
+    // fill 模式：overlay 是 flex column + 居中，长句/大字号/回看展开时内容会超过窗口高度，
+    // 而 overlay 的 overflow:hidden 会**同时**裁掉首行与末行（译文行整行消失）。
+    // 这里给四行字幕一个可收缩的容器（min-height:0 + overflow:hidden），并让内容在
+    // "放得下时居中、放不下时贴底"（见 syncFillStackAlign），保证当前句/译文优先可见。
+    // 非 fill 模式（页内叠层）它只是普通块包裹，宽高随内容，观感与改造前一致。
+    this.stackEl = document.createElement('div');
+    this.stackInner = document.createElement('div');
+    if (this.fill) {
+      const st = this.stackEl.style;
+      st.display = 'flex';
+      st.flexDirection = 'column';
+      st.flex = '0 1 auto';
+      st.minHeight = '0';
+      st.maxHeight = '100%';
+      st.overflow = 'hidden';
+      st.justifyContent = 'center';
+      // 宽度必须拉满，否则 align-items:center 下长句按 max-content 撑开、不在窗口宽度处折行。
+      // 非 fill 模式**不能**写 100%：叠层是 shrink-to-fit 卡片，百分比宽度会让卡片按视口宽度铺开。
+      st.width = '100%';
+      // 内层必须是"不参与收缩"的 flex 子项：否则它会被压到栈的高度、内容从底部溢出，
+      // justify-content 就失去意义（贴底也就保不住译文行）。
+      this.stackInner.style.flex = '0 0 auto';
+      this.stackInner.style.width = '100%';
+    }
+    this.stackEl.appendChild(this.stackInner);
+    overlay.appendChild(this.stackEl);
     storage.get(['tmspeech_prefs', 'tmspeech_lang']).then(r => {
       const prefs = (r['tmspeech_prefs'] as any) || {};
       // 若期间已收到 SET_LANG，保留更新的语言（这次 storage 读取可能早于切换发起）。
       if (!this._langFromMessage) this._lang = (r['tmspeech_lang'] as string) || 'zh_CN';
       const fs = prefs.fontSize || 36;
       // 字幕文字阴影随外观模式走：outline 模式靠多向描边阴影保证任意背景可读
-      const baseStyle = `color:#fff;font-size:${fs}px;font-weight:600;line-height:1.4;text-shadow:${this.subtitleShadow()};word-break:break-word;`;
+      // fill 模式给文案行加成"不参与收缩"的 flex 子项：空间不够时裁掉的是整块上一句，
+      // 而不是把当前句/译文各自压扁一半（文字不会跟着 flex 收缩重排）
+      const fillChild = this.fill ? 'flex:0 0 auto;min-height:0;' : '';
+      const baseStyle = `color:#fff;font-size:${fs}px;font-weight:600;line-height:1.4;text-shadow:${this.subtitleShadow()};word-break:break-word;${fillChild}`;
       if (this.prevEl) {
-        this.prevEl.style.cssText = baseStyle;
+        // fill 模式下上一句最多 2 行（台账 U4）：它是最先可以被牺牲的内容
+        this.prevEl.style.cssText = this.fill
+          ? baseStyle + 'display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;'
+          : baseStyle;
         this.prevEl.style.display = 'none';
         this.prevEl.style.opacity = String(this._prevOpacity);
       }
@@ -238,24 +277,26 @@ export class Overlay {
         this.transEl.style.textShadow = this.subtitleShadow();
       }
     });
-    overlay.appendChild(this.prevEl);
-    overlay.appendChild(this.textEl);
+    this.stackInner.appendChild(this.prevEl);
+    this.stackInner.appendChild(this.textEl);
 
     // 翻译行：跟随字幕字号缩放、随外观模式取描边阴影；无翻译时隐藏不占位
     this.transEl = document.createElement('div');
     this.transEl.style.cssText = [
       'color:#8ec9ff;font-weight:500;line-height:1.4;margin-top:2px;',
       'word-break:break-word;display:none;',
+      this.fill ? 'flex:0 0 auto;min-height:0;' : '',
     ].join('');
-    overlay.appendChild(this.transEl);
+    this.stackInner.appendChild(this.transEl);
 
     // 上一句最终译文行：跟随上一句展示区（prevEl）的透明度基调，字号同当前句译文
     this.prevTransEl = document.createElement('div');
     this.prevTransEl.style.cssText = [
       'color:#8ec9ff;font-weight:500;line-height:1.4;margin-top:1px;',
       'word-break:break-word;display:none;',
+      this.fill ? 'flex:0 0 auto;min-height:0;' : '',
     ].join('');
-    overlay.appendChild(this.prevTransEl);
+    this.stackInner.appendChild(this.prevTransEl);
 
     this.addLockButton();
     // 开关默认开，先按内存偏好挂载；prefs 异步到达后 applyFeatureToggles 会校正
@@ -267,6 +308,8 @@ export class Overlay {
     // 兜底：清掉历史副本可能残留的同 id 节点（如扩展重载前的旧实例），防止视觉上叠加
     document.getElementById('tmspeech-overlay')?.remove();
     this.mountOverlay();
+    // 首帧就按当前内容决定居中/贴底（填充模式下窗口尺寸此刻才可测）
+    this.syncFillStackAlign();
     // 位置/尺寸持久化只属于页内卡片模式；填充模式尺寸恒等于窗口尺寸，无需恢复与监听
     if (!this.fill) {
       // 坑：默认位置用 left:50% + translate(-50%,-50%) 居中，这是"依赖 transform 补偿"
@@ -301,6 +344,7 @@ export class Overlay {
     if (!this.overlay) return;
     this.overlay.remove();
     this.overlay = null; this.prevEl = null; this.textEl = null; this.lockBtn = null;
+    this.stackEl = null; this.stackInner = null;
     this.transEl = null; this.prevTransEl = null;
     this.reviewBtn = null; this.reviewPanel = null; this.reviewOpen = false;
     if (this.reviewCloseTimer) { clearTimeout(this.reviewCloseTimer); this.reviewCloseTimer = null; }
@@ -398,6 +442,7 @@ export class Overlay {
           this.syncPrevTrans();
         }
         if (this.transEl) this.transEl.style.display = 'none';
+        this.syncFillStackAlign();
         break;
       case 'TRANSLATION':
         // 流式译文按句序号路由：当前句（seq === lastDoneSeq+1）进 transEl；
@@ -407,6 +452,7 @@ export class Overlay {
           if (s === this.lastDoneSeq + 1 && this.transEl) {
             this.transEl.textContent = msg.text;
             this.transEl.style.display = '';
+            this.syncFillStackAlign();
           } else if (s === this.lastDoneSeq && s > 0 && this.prevTransEl) {
             this.prevTransEl.textContent = msg.text;
             this.prevTransEl.style.opacity = String(this._prevOpacity);
@@ -461,6 +507,7 @@ export class Overlay {
         if (typeof msg.latencyIndicatorEnabled === 'boolean') this._latencyEnabled = msg.latencyIndicatorEnabled;
         if (typeof msg.overlayBgMode === 'string') this.applyOverlayStyle(msg.overlayBgMode as OverlayBgMode);
         this.applyFeatureToggles();
+        this.syncFillStackAlign();   // 上一句/回看开关会改变文字栈高度
         break;
       }
       case 'OVERLAY_TOGGLE':
@@ -476,12 +523,15 @@ export class Overlay {
         if (this.textEl) { this.textEl.style.fontSize = msg.fontSize + 'px'; this.scheduleSave(); }
         if (this.transEl) { this.transEl.style.fontSize = Math.round(msg.fontSize * 0.6) + 'px'; }
         if (this.prevTransEl) { this.prevTransEl.style.fontSize = Math.round(msg.fontSize * 0.6) + 'px'; }
+        // 字号变了，文字栈的自然高度也变了：重新判断居中/贴底（台账 U4）
+        this.syncFillStackAlign();
         break;
       case 'SET_PREV_OPTS':
         this._showPrev = msg.showPrev;
         this._prevOpacity = (msg.prevOpacity ?? 35) / 100;
         if (this.prevEl) this.prevEl.style.opacity = String(this._prevOpacity);
         if (this.prevTransEl) { this.prevTransEl.style.opacity = String(this._prevOpacity); this.syncPrevTrans(); }
+        this.syncFillStackAlign();
         break;
       case 'RESET_OVERLAY_POSITION':
         if (this.fill) break; // 填充模式无独立位置，重置无意义
@@ -508,7 +558,7 @@ export class Overlay {
   // —— 锁定 ——
   private toggleLock() {
     this._locked = !this._locked;
-    storage.set({ tmspeech_locked: this._locked });
+    storage.set({ tmspeech_locked: this._locked }).catch(() => {});
     this.applyLock();
     // 上行同步给面板与另一宿主（内容页/悬浮窗）。
     // 扩展默认走 chrome.runtime；Web 宿主通过 onLockChanged 换成跨窗口通道。
@@ -636,13 +686,22 @@ export class Overlay {
     this.overlay.appendChild(this.reviewBtn);
 
     this.reviewPanel = document.createElement('div');
-    this.reviewPanel.style.cssText = [
-      'display:none;margin:-10px -16px 14px;padding:8px 14px;',
-      'background:rgba(10,10,20,0.85);border:1px solid rgba(255,255,255,0.1);',
-      'border-radius:12px;max-height:40vh;overflow-y:auto;user-select:text;',
-      'pointer-events:auto;',
-      'box-shadow:0 4px 24px rgba(0,0,0,0.4);',
-    ].join('');
+    // fill 模式：回看面板**绝对定位覆盖**在字幕上，不占文字栈的流内高度（台账 U4）——
+    // 否则展开 40vh 的列表会把字幕区挤成一条缝，再叠加居中裁切，首末行一起消失。
+    this.reviewPanel.style.cssText = this.fill
+      ? [
+          'display:none;position:absolute;left:8px;right:8px;top:40px;bottom:8px;',
+          'padding:8px 14px;background:rgba(10,10,20,0.92);border:1px solid rgba(255,255,255,0.1);',
+          'border-radius:12px;overflow-y:auto;user-select:text;pointer-events:auto;',
+          'z-index:2147483647;box-shadow:0 4px 24px rgba(0,0,0,0.4);',
+        ].join('')
+      : [
+          'display:none;margin:-10px -16px 14px;padding:8px 14px;',
+          'background:rgba(10,10,20,0.85);border:1px solid rgba(255,255,255,0.1);',
+          'border-radius:12px;max-height:40vh;overflow-y:auto;user-select:text;',
+          'pointer-events:auto;',
+          'box-shadow:0 4px 24px rgba(0,0,0,0.4);',
+        ].join('');
     this.overlay.insertBefore(this.reviewPanel, this.overlay.firstChild);
 
     const syncHandleVisibility = () => {
@@ -871,7 +930,7 @@ export class Overlay {
         width: this.overlay.style.width,
         height: this.overlay.style.height,
       },
-    });
+    }).catch(() => {});   // 写失败（Web 配额/隐私模式）只影响下次位置，不能变成未处理 rejection
   }
 
   private scheduleSave() {
@@ -929,11 +988,13 @@ export class Overlay {
   private setText(text: string) {
     if (!this.textEl) { this._pendingText = text; return; }
     this.textEl.textContent = text;
+    this.syncFillStackAlign();
   }
 
   private syncPrevTrans() {
     if (!this.prevTransEl) return;
     this.prevTransEl.style.display = (this._showPrev && !!this.prevTransEl.textContent) ? '' : 'none';
+    this.syncFillStackAlign();
   }
 
   private setOverlayText(prev: string, current: string) {
@@ -941,8 +1002,35 @@ export class Overlay {
     if (!pe || !te) return;
     const showPrev = this._showPrev && prev;
     pe.textContent = prev;
-    pe.style.display = showPrev ? '' : 'none';
+    // fill 模式下上一句用 -webkit-box 才能吃 line-clamp；设回 '' 会退回块级、丢掉 2 行限制。
+    // 逻辑可见态记在 _prevWantedShown：空间不够时 syncFillStackAlign 会把它临时隐藏，
+    // 且下次消息到达时不能把"临时隐藏"当成用户的"不显示上一句"。
+    this._prevWantedShown = !!showPrev;
+    pe.style.display = showPrev ? (this.fill ? '-webkit-box' : '') : 'none';
     te.textContent = current;
     this.syncPrevTrans();
   }
+
+  /** fill 模式：文字栈"放得下就居中、放不下就贴底 + 先牺牲次要行"（台账 U4）。
+   *  空间不够时按优先级让步：上一句（已钳 2 行）→ 上一句译文 → 再不够才贴底裁顶部；
+   *  贴底是为了保住最关键的两行（当前句 + 译文），只让上方内容被裁掉。
+   *  flex 居中裁切则会首行末行同时被切、译文明明有却整行消失。
+   *  用 stackInner 的自然高度与栈的可视高度比：内容轴对齐会改变 scrollHeight 口径，不能拿它判。 */
+  private syncFillStackAlign() {
+    if (!this.fill || !this.stackEl || !this.stackInner || !this.prevEl) return;
+    const over = () => this.stackInner!.offsetHeight > this.stackEl!.clientHeight + 1;
+    // 先按"用户设置"恢复两行次要内容的逻辑态（前一次可能因空间不足被临时隐藏）
+    this.prevEl.style.display = this._prevWantedShown ? '-webkit-box' : 'none';
+    if (this.prevTransEl) {
+      this.prevTransEl.style.display = (this._showPrev && this.prevTransEl.textContent) ? '' : 'none';
+    }
+    // 上一句最先让位：很多场景下隐藏它之后当前句 + 译文就都放得下了
+    if (over() && this._prevWantedShown) this.prevEl.style.display = 'none';
+    // 上一句译文同样次要，仍不够就让位（它挂在最底部，留着会把当前句顶出去）
+    if (over() && this.prevTransEl) this.prevTransEl.style.display = 'none';
+    this.stackEl.style.justifyContent = over() ? 'flex-end' : 'center';
+  }
+
+  /** 宿主把叠层搬进/搬出画中画后调一次：窗口尺寸变了，居中/贴底要重算。 */
+  refreshFillLayout() { this.syncFillStackAlign(); }
 }

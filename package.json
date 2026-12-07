@@ -37,6 +37,6 @@
     "onnxruntime-web": "1.21.0"
   },
   "engines": {
-    "node": ">=18.12"
+    "node": ">=22.18"
   }
 }

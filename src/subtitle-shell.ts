@@ -26,7 +26,8 @@ export interface SubtitleShellOptions {
   onRestoreHostWindow?: () => void;
   // 浮窗被关闭前的收尾（Web 版通知面板）
   onTeardown?: () => void;
-  // 置顶成功后的宿主动作：扩展把原窗口最小化进任务栏；Web 版无此能力，不传即可
+  // 置顶成功后的宿主动作：扩展把原窗口最小化进任务栏；Web 版没有最小化权限，
+  // 由 web/subtitle.ts 把原窗缩成小窗并显示一行"已置顶"说明（否则只剩一块纯黑空窗）
   onPinned?: () => void;
   // 叠层里点锁定后上行给面板（扩展走 chrome.runtime，Web 走跨窗口通道）
   onLockChanged?: (locked: boolean) => void;
@@ -80,6 +81,11 @@ export class SubtitleShell {
   // 消息入口：显示类交给共享叠层（协议与页内 content.ts 完全一致），
   // 状态类由浮窗自用（停止按钮可用态）。
   handle(msg: any) {
+    // 字号基线必须与下发值保持同步：A+/A− 是基于 this.fontSize 自增自减的。
+    // 面板把字号调到 60 后这里若还停在旧值 34，点一下 A+ 会先跳回 36 并把 36 写进偏好。
+    if (msg?.type === 'SET_FONT_SIZE' && typeof msg.fontSize === 'number') {
+      this.fontSize = Math.min(FS_MAX, Math.max(FS_MIN, msg.fontSize));
+    }
     if (msg?.type === 'STATUS_CHANGED') {
       this.running = msg.status === 'Running';
       if (this.btnStop) this.btnStop.disabled = !this.running;
@@ -177,6 +183,7 @@ export class SubtitleShell {
     // 窗口并重建按钮状态，否则宿主若因“保留浮窗读原因”不关窗，会留下一个纯空白窗口，
     // 连提示的“点此关闭”和停止按钮都没有。
     try { document.body.appendChild(this.pipRoot); } catch { /* 文档正在关闭 */ }
+    this.overlay.refreshFillLayout();   // 窗口尺寸变了，文字栈居中/贴底要重算
     this.updatePinButton();
     this.opts.onPipClosed?.();
   };
@@ -190,6 +197,7 @@ export class SubtitleShell {
     w.removeEventListener('pagehide', this.onPipHide);
     try { w.close(); } catch { /* 已在关闭中 */ }
     document.body.appendChild(this.pipRoot);
+    this.overlay.refreshFillLayout();   // 搬回原窗口后尺寸不同，重算居中/贴底
     this.updatePinButton();
     // 恢复原窗口到前台（置顶时它被最小化/被压到后面）
     this.opts.onRestoreHostWindow?.();
@@ -205,6 +213,7 @@ export class SubtitleShell {
     this.pipWin = w;
     w.document.body.append(this.pipRoot);
     w.addEventListener('pagehide', this.onPipHide);
+    this.overlay.refreshFillLayout();   // 画中画里的可用高度与主窗不同，重算居中/贴底
     this.updatePinButton();
     // 坑：画中画窗口不能比 opener 活得久——原窗口必须存活，无法"关掉"。
     // 置顶成功后把它藏起来（扩展侧最小化进任务栏），桌面上就只剩置顶的字幕画中画窗口。
@@ -216,7 +225,8 @@ export class SubtitleShell {
     this.opts.onFontSize?.(this.fontSize);
     storage.get('tmspeech_prefs').then(r => {
       const prefs = (r['tmspeech_prefs'] as any) || {};
-      storage.set({ tmspeech_prefs: { ...prefs, fontSize: this.fontSize } });
+      // 写失败（Web 配额满/隐私模式）只影响"下次记住字号"，不能变成未处理的 rejection
+      storage.set({ tmspeech_prefs: { ...prefs, fontSize: this.fontSize } }).catch(() => {});
     });
   }
 
@@ -237,5 +247,13 @@ export class SubtitleShell {
       this.btnStop.setAttribute('aria-label', tr('btnStop'));
     }
     document.title = tr('appTitle');
+    // 台账 C5：<html lang> 静态是 zh-CN，面板切英文后浮窗/画中画文档仍是中文语言标记
+    //（读屏、浏览器翻译、断词都按它）。lang 目前只有 zh_CN / en 两种。
+    document.documentElement.lang = this.lang === 'zh_CN' ? 'zh-CN' : 'en';
+    // 画中画是**另一个文档**，它的 <html lang> 不会跟着 opener 变；不补这一步，
+    // 置顶后读屏仍把字幕当"无语言"处理。
+    try {
+      if (this.pipWin) this.pipWin.document.documentElement.lang = document.documentElement.lang;
+    } catch { /* 画中画正在关闭 */ }
   }
 }

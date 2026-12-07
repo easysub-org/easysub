@@ -127,3 +127,62 @@ test('幂等：对已加标点的结果再调用一次，结果不变', () => {
   const twice = addPunctuation(once);
   assert.equal(twice, once, `二次调用不应继续加标点：${once} → ${twice}`);
 });
+
+// —— 句子大小写规范化（台账 U7）——
+// 旧实现：长度 ≤2 或全大写长度 >3 就整体小写（US→us / GPT→Gpt / API→api），
+// 其余词还逐个首字母大写（句中 AND → And）。下面锁死"句首大写、句中普通词小写、缩写保留"。
+
+test('★ 缩写原样保留：US / UK / API / GPT / CPU 不被小写或改成首字母大写', () => {
+  withoutModel();
+  const out = addPunctuation('US officials use the API and GPT on CPU');
+  for (const abbr of ['US', 'API', 'GPT', 'CPU']) {
+    assert.ok(out.includes(abbr), `缩写「${abbr}」被写坏：${out}`);
+  }
+});
+
+test('★ 句中普通词不大写：只有句首词大写', () => {
+  withoutModel();
+  assert.equal(addPunctuation('and then we left'), 'And then we left.');
+  assert.equal(addPunctuation('the meeting covered next quarter plans'), 'The meeting covered next quarter plans.');
+});
+
+test('★ 含数字 token 原样保留（4G / 5G 不被小写成 4g / 5g）', () => {
+  withoutModel();
+  const out = addPunctuation('the new 4G network replaced 5G phones');
+  assert.ok(out.includes('4G') && out.includes('5G'), `含数字 token 被写坏：${out}`);
+});
+
+test('★ 连字符复合词保留原样（Wi-Fi）', () => {
+  withoutModel();
+  const out = addPunctuation('we use Wi-Fi here');
+  assert.ok(out.includes('Wi-Fi'), `连字符词被写坏：${out}`);
+});
+
+test('★ 中英混排：CJK 原样，句中英文缩写保留、普通词小写', () => {
+  withoutModel();
+  const out = addPunctuation('我们使用API和GPT模型');
+  assert.ok(out.includes('API') && out.includes('GPT'), `缩写被写坏：${out}`);
+  assert.ok(out.startsWith('我们使用'), `中文不该被改动：${out}`);
+  assert.ok(out.endsWith('。'), `中文句应以句号收尾：${out}`);
+});
+
+test('★ 大写的普通英文词（AND/THE）仍按普通词处理，不因全大写被当缩写保留', () => {
+  withoutModel();
+  const out = addPunctuation('THE PLAN AND THE BUDGET');
+  assert.ok(!/\bAND\b/.test(out.replace('And', '')) || out.includes('and'), `句中 AND 不该保持全大写：${out}`);
+  assert.ok(out.startsWith('The ') || out.startsWith('THE '), `句首词应大写：${out}`);
+  assert.ok(out.includes('the') || out.includes('The'), `普通词应小写：${out}`);
+});
+
+test('★ 全大写的普通短词（THE/BIG/DOG/BY）不被当成缩写，句中仍小写', () => {
+  withoutModel();
+  assert.equal(addPunctuation('THE BIG DOG SAT BY THE FIRE'), 'The big dog sat by the fire.');
+});
+
+test('★ 句首缩写保持大写，普通词仍小写（US officials…）', () => {
+  withoutModel();
+  const out = addPunctuation('US officials said the API changed');
+  assert.ok(out.startsWith('US '), `句首缩写不该被改成 Us/us：${out}`);
+  assert.ok(out.includes('officials said'), `句中普通词应小写：${out}`);
+  assert.ok(out.includes('API'), `句中缩写应保留：${out}`);
+});

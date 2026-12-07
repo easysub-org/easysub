@@ -28,6 +28,11 @@ const CHANNEL_NAME = 'easysub-web';
 // 连续这么久没有任何入站（面板崩溃/被任务管理器杀掉，beforeunload 都没跑到）时，
 // 浮窗不能永远停在"运行中"——字幕早就不会再来，按钮却还是可点的。
 const PEER_LOST_MS = 8000;
+// 台账 W4：浮窗侧判失联必须更宽松。面板加载大模型/首次编译 wasm 时主线程会连续阻塞
+// 十几秒，期间 ack 全被卡住 —— 8 秒就判"面板已死"是误报（旧的失联处理会误把停止按钮
+// 禁用、把还在跑的字幕行盖成"识别已停止"）。面板侧仍用 8 秒：浮窗被导航走/丢弃时
+// 面板要及时收掉会话，这个语义不能在本次修改。
+const SUBTITLE_PEER_LOST_MS = 20000;
 const PEER_LOST_CHECK_MS = 2000;
 // 配对号在浮窗 URL 上的参数名（面板开窗时带上，浮窗打开时读出来）
 export const PAIR_PARAM = 'pair';
@@ -51,10 +56,10 @@ let awaitingPeerReady = true;
 let readySent = false;
 
 // 兜底：极老环境无 BroadcastChannel 时用 window.postMessage 直投。
-// targetOrigin 用 '*'：file:// 下 origin 是 "null"，用它做匹配会一条都发不出去；
-// 消息体只有字幕/状态，不含敏感数据，可接受。
 // 目标：浮窗角色投 window.opener；面板角色没有 opener，投自己 open 出来的浮窗
 // 引用（setFallbackPeerWindow 登记）。两个方向都不依赖广播，点对点送达。
+// 台账 C6：以前 targetOrigin 用 '*'，任意源的窗口都能收到这些消息（含字幕文本）；
+// 现在先校验目标窗口同源，再用 location.origin 作为 targetOrigin。
 let fallbackTarget: Window | null = null;
 export function setFallbackPeerWindow(w: Window | null) {
   fallbackTarget = w && !w.closed ? w : null;
@@ -63,7 +68,11 @@ export function setFallbackPeerWindow(w: Window | null) {
 function postViaOpener(msg: any) {
   const w = role === 'subtitle' ? (window.opener as Window | null) : fallbackTarget;
   if (!w) return;
-  try { w.postMessage({ from: role, pair: pairId, msg }, '*'); } catch { /* 已关闭 */ }
+  // 读 location 失败（跨源 SecurityError）或不同源：宁可不发，也不能把消息投给陌生源
+  try {
+    if (w.location.origin !== location.origin) return;
+  } catch { return; }
+  try { w.postMessage({ from: role, pair: pairId, msg }, location.origin); } catch { /* 已关闭 */ }
 }
 
 export function sendToPeer(msg: any): boolean {
@@ -93,6 +102,8 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
   role = r;
   handler = onMessage;
   onPeerReady = onPeerReconnected ?? null;
+  // 两个角色对"多久没入站算失联"的容忍度不同（见 SUBTITLE_PEER_LOST_MS 注释）
+  const lostMs = r === 'subtitle' ? SUBTITLE_PEER_LOST_MS : PEER_LOST_MS;
 
   // 最后一次收到对端消息的时刻。心跳/ack/业务消息都算——只要通道还活着就一定有入站。
   let lastPeerMsgAt = Date.now();
@@ -172,8 +183,9 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
 
   // 心跳与失联看门狗，两个角色都要：
   //   - 浮窗发 hello（保活）；面板收到后回 ack。正常时每 2 秒必有一次入站往返。
-  //   - 连续 PEER_LOST_MS 没有任何入站 → 对端已不在（浮窗被导航走/被浏览器丢弃、
+  //   - 连续 lostMs 没有任何入站 → 对端已不在（浮窗被导航走/被浏览器丢弃、
   //     或面板崩溃被强杀导致 beforeunload 没跑到）→ 上报，由宿主如实收敛。
+  //   lostMs 按角色取值：浮窗侧 20s（见 SUBTITLE_PEER_LOST_MS），面板侧仍是 8s。
   // 面板侧的 onPeerLost 只在"本该有浮窗"时才会被宿主采取动作（见 web/panel.ts），
   // 所以这里无条件安装不会误伤"用户主动关掉字幕显示"的正常情形。
   if (role === 'subtitle') {
@@ -185,7 +197,7 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
     helloTimer = setInterval(beat, HELLO_INTERVAL_MS);
   }
   peerWatchTimer = setInterval(() => {
-    if (lostNotified || Date.now() - lastPeerMsgAt < PEER_LOST_MS) return;
+    if (lostNotified || Date.now() - lastPeerMsgAt < lostMs) return;
     lostNotified = true;
     peerSeen = false;
     onPeerLost?.();

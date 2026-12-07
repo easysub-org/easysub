@@ -7,7 +7,7 @@
 //   ② 在用户手势内预取屏幕共享音频流（getDisplayMedia 要求瞬时用户激活）；
 //   ③ 管理字幕浮窗（window.open，对应扩展自动弹出的悬浮字幕窗）；
 //   ④ 把音源收成"系统音频 / 麦克风"两态、把提示语换成 Web 版说法。
-import { mountPanel, requireCrossOriginIsolation, isAsrModelReady, type PanelHostHooks } from '../panel';
+import { mountPanel, requireCrossOriginIsolation, isAsrModelReady, syncFontSizeFromHost, type PanelHostHooks } from '../panel';
 import { getLang, tSync } from '../i18n';
 import { resolveUrl } from '../platform';
 import {
@@ -63,6 +63,12 @@ let restoreGeom: ParkRect | null = null;
 let parkGen = 0;
 // 只提示一次"这个浏览器不让脚本挪窗口"，避免每次开始识别都刷一条日志
 let parkRefusedWarned = false;
+// 一次性故障原因（让位失败 / 弹窗被拦截）：台账 U6。
+// 这两个警告写在 #webNote 上，而每次 applyLang 都会跑 customizeText →
+// renderReadinessHint 用"模型提示"覆盖它 —— 语言一切换，用户刚看到的失败原因就没了。
+// 用 i18n key 记录（切语言时还能按新语言重译），由 renderReadinessHint 优先渲染；
+// 只有"问题真的消失"（成功让位 markParked / 成功开窗）才清。
+let webNoteWarning: string | null = null;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -158,6 +164,8 @@ async function parkPanelWindow(restoreOverride?: ParkRect): Promise<void> {
 
   if (!parkRefusedWarned) {
     parkRefusedWarned = true;
+    // 先记账再渲染：随后任何一次 applyLang 都不能把这条原因冲掉（见 webNoteWarning）
+    webNoteWarning = 'webParkRefused';
     // 真实浏览器限制，不是故障：字幕浮窗本身完全正常，只是本页不能自动让位。
     // 如实说明并给出用户自己能做的动作，而不是假装挪过了。
     void getLang().then((lang) => {
@@ -266,6 +274,8 @@ function openSubtitleWindow(): Window | null {
   // 继续跑下去用户只会看到"识别中却什么都没有"。告知用户放行弹窗，并让宿主知道
   // "显示端不可用"（浮窗开不出来时不该让会话在没有显示端的情况下继续）。
   if (!w) {
+    // 记账（原因键）先于异步取语言：否则这期间的一次 applyLang 会把它冲掉（U6）
+    webNoteWarning = 'webPopupBlocked';
     void getLang().then((lang) => {
       const text = tSync(lang, 'webPopupBlocked');
       emitLog(text);
@@ -274,12 +284,20 @@ function openSubtitleWindow(): Window | null {
     });
     return null;
   }
+  // 开窗成功 = "弹窗被拦截"这个问题已经消失：撤掉那条警告（只撤它，别误清让位警告）
+  if (webNoteWarning === 'webPopupBlocked') resetWebNote();
   return w;
 }
 
 // —— 跨窗口通道：字幕浮窗回来的消息（锁定切换、浮窗关闭）——
 setChannelPairId(PAIR_ID);
-initChannel('panel', (msg) => handleFromSubtitle(msg), () => {
+initChannel('panel', (msg) => {
+  // 浮窗 A+/A− 的字号回流（台账 U1）：host 的 handleFromSubtitle 不认识这条消息，
+  // 面板滑块会停在旧值；这里先同步 UI，再照常交给宿主处理其它消息。
+  // 更新逻辑复用 panel.ts 的 syncFontSizeFromHost（扩展侧同一份，不另写一套）。
+  if (msg?.type === 'SET_FONT_SIZE') syncFontSizeFromHost(Number(msg.fontSize));
+  return handleFromSubtitle(msg);
+}, () => {
   // 浮窗重新握手（首次连接、或面板刷新后靠心跳自愈）：补推偏好与当前状态，
   // 否则刷新过的面板会把"仍活着的浮窗"留在一个没有显示设置的空白状态。
   void primeSubtitlePrefs();
@@ -516,6 +534,13 @@ function readinessReason(): string | null {
 function renderReadinessHint(reason: string | null, lang: string) {
   const note = document.getElementById('webNote');
   if (!note) return;
+  // 一次性故障原因优先：语言切换时按当前语言重译，而不是被"模型提示"覆盖掉（U6）
+  if (webNoteWarning) {
+    note.textContent = tSync(lang, webNoteWarning);
+    note.style.borderColor = '#f0a020';
+    note.style.color = 'var(--text)';
+    return;
+  }
   if (reason) {
     note.textContent = tSync(lang, reason);
     note.style.borderColor = '#f0a020';
@@ -534,6 +559,7 @@ void getLang().then((lang) => renderReadinessHint(startupReason, lang));
 // 把常驻说明区恢复成"环境/模型提示"。让位失败时说明区被借去放警告，让位成功后
 // 由 markParked 调它撤掉警告、还原常规提示。
 function resetWebNote() {
+  webNoteWarning = null;
   void getLang().then((lang) => renderReadinessHint(startupReason, lang));
 }
 
