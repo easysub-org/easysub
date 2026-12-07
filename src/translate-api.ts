@@ -4,7 +4,7 @@
  * OpenAI 兼容 API 的翻译后端（纯函数，便于单测；实际 fetch 在 translation-worker 里）。
  *
  * 为什么要单独一个模块：翻译有两条来源（内置离线模型 / 用户自己的 OpenAI 兼容 API），
- * 二者必须**共用同一条调度与显示链路**（队列、跟句重译、定稿、seq/epoch 对账、延迟显示）。
+ * 二者必须**共用同一条调度与显示链路**（队列、跟句重译、定稿、seq/gen 对账、延迟显示）。
  * 所以这里只做"把一次翻译变成一次 HTTP 请求、再把响应变回一段译文"，
  * 调度一律不动。
  *
@@ -72,6 +72,13 @@ export function normalizeChatUrl(base: string): string {
   if (!raw) throw new Error('API 地址为空');
   // 允许用户直接粘完整端点；也允许只填 host:port
   let url = raw.replace(/\/+$/, '');
+  // T4：`http:/127.0.0.1:11434`（协议后只有一个斜杠）既不是合法的"已有协议"，也不该被当成
+  // 没写协议 —— 否则会被拼成 `https://http:/127.0.0.1:11434/...`，fetch 抛 TypeError，
+  // 最后走到"Failed to fetch"分支被误报成 CORS/服务端放行问题（用户越查越偏）。
+  // 注意：只匹配"scheme:/"（单斜杠）；`http://`、以及无 scheme 的 `host:port`（冒号后不是斜杠）都不受影响。
+  if (/^[a-z][a-z0-9+.-]*:\/(?!\/)/i.test(raw)) {
+    throw new Error(`API 地址格式不对（协议后面应该有两个斜杠）：${raw}`);
+  }
   // 坑（盲审 major）：文档一直承诺"地址填 host:port 或到 /v1 都行"，但无 scheme 的输入
   // 根本走不通 —— `new URL('127.0.0.1:11434')` 直接失败、`'localhost:11434'` 会被当成
   // scheme `localhost:`。更隐蔽的是 originPatternFor 随之返回 null → **把已装的 Origin 规则
@@ -142,6 +149,13 @@ export function parseKeyValueLines(text: string): ParsedLines {
   for (const rawLine of String(text || '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+    // T11：整行是一个 URL（用户把"API 地址"粘进了「附加 Headers / 请求体字段」框）。
+    // 按首个冒号切分会得到 key="http"、value="//127.0.0.1:11434/v1" 这种垃圾字段 ——
+    // 服务端要么忽略、要么 400，而用户完全看不出是自己粘错了框。直接当坏行回报。
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(line)) {
+      problems.push(rawLine);
+      continue;
+    }
     const at = line.indexOf(':');
     if (at <= 0) {
       // 「删除默认字段」标记 `!key`：**不需要冒号**（写成 `!max_tokens` 即可）。
@@ -155,7 +169,9 @@ export function parseKeyValueLines(text: string): ParsedLines {
     }
     const key = line.slice(0, at).trim();
     const rest = line.slice(at + 1).trim();
-    if (!key) {
+    // T11：一行纯 URL（`http://x`）会按首个冒号切出 key="http" —— 那是"把地址粘错了框"，
+    // 应该回报"格式不对"，而不是变成一个服务端看不懂的垃圾字段。字段名按常见写法校验。
+    if (!key || !/^[A-Za-z0-9_.-]+$/.test(key)) {
       problems.push(rawLine);
       continue;
     }
@@ -295,11 +311,17 @@ export function buildApiRequest(cfg: ApiConfig, text: string,
     if (LOCKED_BODY_KEYS.includes(k) && !ignored.includes(k)) ignored.push(k);
   }
   const reasoning = String(cfg.reasoning || '').trim();
+  // T8：`Math.floor(Infinity) === Infinity` → JSON.stringify 会写成 `null` → 服务端 400。
+  // 非法/非有限值回落到按输入长度算的预算；超大值夹到硬上限（与调度实际会传的量级一致）。
+  const maxTokensSanitized = (() => {
+    const n = Math.floor(Number(maxTokens));
+    if (!Number.isFinite(n) || n <= 0) return translateTokenBudget(text);
+    return Math.min(n, TRANSLATE_TOKENS_CAP * 8);
+  })();
   const body: Record<string, any> = {
     model,
     temperature: 0,
-    // 非法值（0/NaN）回落到按输入长度算的预算，而不是写死 128（见 translateTokenBudget）
-    max_tokens: Math.max(1, Math.floor(Number(maxTokens)) || translateTokenBudget(text)),
+    max_tokens: maxTokensSanitized,
     // 推理控制：**空就不注入**（不认识该字段的服务会 400）；填了才注入。
     // 放在附加字段之前 = 它只是"默认值"，用户仍可在附加字段里写 reasoning_effort 覆盖它，
     // 与"附加字段覆盖默认值"的整体语义保持一致。
@@ -356,7 +378,14 @@ export function buildApiRequest(cfg: ApiConfig, text: string,
 /** 从 OpenAI 兼容响应里取译文；取不到返回 null（由调用方报可读错误）。 */
 export function extractTranslation(payload: any): string | null {
   const choice = payload?.choices?.[0];
-  const content = choice?.message?.content ?? choice?.text ?? null;
+  const raw = choice?.message?.content ?? choice?.text ?? null;
+  // T2：OpenAI 兼容网关在多模态/部分实现里会把 content 返回成**分段数组**
+  // （`[{type:'text',text:'…'}]`）。以前 `typeof !== 'string'` 一刀切成 null → worker 报
+  // "响应里没有译文"，引擎重试到放弃，用户看到的却是"模型可能拒答"（模型其实返回了译文）。
+  // 这里把数组里的文本段拼起来；其它非字符串形态（对象/null）仍返回 null。
+  const content = Array.isArray(raw)
+    ? raw.map((part: any) => (typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : ''))).join('')
+    : raw;
   if (typeof content !== 'string') return null;
   const text = content.trim();
   return text || null;

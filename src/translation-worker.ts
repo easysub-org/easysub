@@ -32,6 +32,9 @@ const MODEL_PAIRS: Record<string, string> = {
 let setupDone = false;
 let setupError: string | null = null;
 let wasmPaths: string | undefined;
+//: T10：`globalThis.fetch` 是否已被我们包裹过。setup() 失败后 RESET_MODEL_CACHE 会清
+//: `setupError` 让它重试；没有这个守卫时，重试会把 fetch 再包一层（tmspeech:// 处理两遍）。
+let fetchWrapped = false;
 
 function isCJK(text: string): boolean {
   return /[\u3400-\u4dbf\u4e00-\u9fff]/.test(text);
@@ -81,6 +84,7 @@ function setup() {
       wasmCfg.wasmPaths = wasmPaths;
     }
 
+    if (fetchWrapped) { setupDone = true; return; }
     const origFetch = globalThis.fetch.bind(globalThis);
     globalThis.fetch = (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : (input?.url ?? '');
@@ -96,6 +100,7 @@ function setup() {
       }
       return origFetch(input, init);
     };
+    fetchWrapped = true;
     setupDone = true;
   } catch (e: any) {
     setupError = e?.message || String(e);
@@ -118,8 +123,12 @@ const loading = new Map<string, Promise<LoadResult>>();
 //: 模型缓存代次：RESET_MODEL_CACHE 递增。用来丢弃"重新导入途中才完成"的旧加载结果（见 getPipeline）。
 let loadEpoch = 0;
 let lastNoModelDebug: any = null;
-//: 最近一次 API 请求里被护栏忽略的字段（messages/stream）。随 TRANSLATION 回包带给引擎记日志。
-let lastIgnored: string[] = [];
+/**
+ * T5：本条任务里被护栏忽略的字段（messages/stream）。**按任务**传递，不再用模块级全局——
+ * 60s job 超时只是"不再等"，被放弃的那次 API 调用随后仍会完成并写全局值，把**下一条**任务
+ * 回包里的 ignored 换成上一条请求的（引擎会因此误报一次"请求字段被忽略"日志）。
+ */
+type IgnoreSink = { ignored: string[] };
 
 async function getPipeline(modelId: string): Promise<LoadResult> {
   if (loadCache[modelId]) return loadCache[modelId];
@@ -156,6 +165,12 @@ async function getPipeline(modelId: string): Promise<LoadResult> {
       return (loadCache[modelId] = { pipe });
     } catch (e: any) {
       console.log('[translation-worker] load-fail', modelId, (Date.now() - t0) + 'ms', e?.message || String(e));
+      // T1：与成功路径同口径 —— RESET_MODEL_CACHE 之前发起、之后才失败的加载，其错误是
+      // **旧文件**的结论，不能写进新缓存（error 是永久记忆化的，只有下一次 RESET 才解除）：
+      // 否则"导入新模型后一句都不翻，必须再导入一次/重启"。
+      if (epochAtStart !== loadEpoch) {
+        return { error: '模型已重新导入，本次加载作废（下一句会重新加载）' };
+      }
       // 加载失败（文件在但坏了/不兼容）保持记忆化：不记忆化的话每句都会重跑一遍
       // 216MB 的模型加载，直接拖垮机器。修好模型后由 RESET_MODEL_CACHE 解除。
       return (loadCache[modelId] = { error: e?.message || String(e) });
@@ -174,12 +189,13 @@ async function getPipeline(modelId: string): Promise<LoadResult> {
  * 超时**必须有界**（AbortController）：调度没改，但新来源要自己保证慢模型不把队列堵死。
  */
 async function translateViaApi(text: string, direction: 'auto' | 'zh-en' | 'en-zh',
-                               maxNewTokens: number): Promise<string | null> {
+                               maxNewTokens: number, hold: IgnoreSink): Promise<string | null> {
   if (!apiConfig) throw new Error('API 未配置：请在面板「实时翻译 → 翻译来源」里填地址与模型名');
   const { url, headers, body, ignored } = buildApiRequest(apiConfig, text, direction, maxNewTokens);
-  lastIgnored = ignored;
+  hold.ignored = ignored;   // T5：只写给本条任务
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  let raceTimer: any = null;   // T3：竞速用的定时器也要能清（以前成功请求也白留一个 15s 定时器）
   const t0 = Date.now();
   try {
     // 坑（用户实测"用一会就挂了"）：只靠 AbortController 不够 —— Web 版中间有
@@ -194,7 +210,7 @@ async function translateViaApi(text: string, direction: 'auto' | 'zh-en' | 'en-z
         signal: controller.signal,
       }),
       new Promise<Response>((_resolve, reject) => {
-        setTimeout(() => reject(new Error(
+        raceTimer = setTimeout(() => reject(new Error(
           `翻译超时（>${Math.round(API_TIMEOUT_MS / 1000)} 秒未返回）：模型太慢或服务卡住了 —— 换更小的模型，或检查服务是否还在响应`)),
           API_TIMEOUT_MS);
       }),
@@ -250,6 +266,7 @@ async function translateViaApi(text: string, direction: 'auto' | 'zh-en' | 'en-z
     throw err;
   } finally {
     clearTimeout(timer);
+    if (raceTimer) clearTimeout(raceTimer);   // T3
   }
 }
 
@@ -269,8 +286,9 @@ function contentForDebug(text: any, limit = 80): string {
 }
 
 async function translate(text: string, direction: 'auto' | 'zh-en' | 'en-zh',
-                         maxNewTokens = translateTokenBudget(text)): Promise<string | null> {
-  if (source === 'api') return translateViaApi(text, direction, maxNewTokens);
+                         maxNewTokens = translateTokenBudget(text),
+                         hold: IgnoreSink = { ignored: [] }): Promise<string | null> {
+  if (source === 'api') return translateViaApi(text, direction, maxNewTokens, hold);
   setup();
   if (setupError) throw new Error(setupError);
   const modelId = modelIdFor(direction, text);
@@ -343,6 +361,9 @@ self.onmessage = (e: MessageEvent) => {
     // 面板里的「翻译来源」+ API 三项（地址/模型/Key）+ 用户自定义 Headers/请求体字段。
     // 会话开始时随 setTranslationLive 一起下发；不改任何队列语义。
     source = msg.source === 'api' ? 'api' : 'builtin';
+    // T9：切来源/切配置后，"上一次内置模式"的缺模型诊断（键表快照）已经不代表当前状态，
+    // 别让它随下一次回包带给引擎（面板/日志里会看到不相关的模型信息）。
+    lastNoModelDebug = null;
     apiConfig = source === 'api'
       ? {
           base: String(msg.base || DEFAULT_API_BASE),
@@ -365,13 +386,20 @@ self.onmessage = (e: MessageEvent) => {
   const gen = msg.gen;
   workChain = workChain.then(async () => {
     let timeoutTimer: any = null;
-    lastIgnored = [];   // 每个任务独立；内置模型路径不会设置它，避免吃上一条 API 的残留
+    // T5：ignored 按任务独占（内置模型路径不会写它，因此天然是空数组，不会吃上一条 API 的残留）
+    const hold: IgnoreSink = { ignored: [] };
     try {
       const reqText = String(msg.text ?? '');
+      // T6：`??` 只挡 null/undefined，`maxNewTokens: 0` 会穿透成 `max_new_tokens: 0`（恒空输出，
+      // 整句重试到放弃）；与 API 路径的 `Math.max(1, …)` 兜底保持同一口径。
+      const requested = Math.floor(Number(msg.maxNewTokens));
+      const budget = Number.isFinite(requested) && requested > 0
+        ? requested
+        : translateTokenBudget(reqText);
       const text = await Promise.race([
         // 引擎（pumpTranslate）总会带 maxNewTokens；这里再按输入长度兜一次，别回落到写死的 128
         // 导致长句译文被截断（A1）。「测试翻译」显式带 24，优先用它。
-        translate(reqText, msg.direction || 'auto', msg.maxNewTokens ?? translateTokenBudget(reqText)),
+        translate(reqText, msg.direction || 'auto', budget, hold),
         new Promise<never>((_resolve, reject) => {
           timeoutTimer = setTimeout(
             () => reject(new Error(`翻译处理超时（>${Math.round(TRANSLATE_JOB_TIMEOUT_MS / 1000)} 秒）：模型加载或推理卡住`)),
@@ -386,10 +414,10 @@ self.onmessage = (e: MessageEvent) => {
         error: null,
         test: msg.test,
         debug: text == null ? lastNoModelDebug : null,
-        ignored: lastIgnored,
+        ignored: hold.ignored,
       });
     } catch (err: any) {
-      postMessage({ type: 'TRANSLATION', id, kind, seq, gen, text: null, ok: false, reason: 'error', error: err?.message || String(err), test: msg.test, ignored: lastIgnored });
+      postMessage({ type: 'TRANSLATION', id, kind, seq, gen, text: null, ok: false, reason: 'error', error: err?.message || String(err), test: msg.test, ignored: hold.ignored });
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
     }

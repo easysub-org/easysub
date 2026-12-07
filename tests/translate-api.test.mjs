@@ -1013,3 +1013,80 @@ test('E9：更新既有 backlog 的文本时重置重试次数', (t) => {
   assert.equal(job.attempts, undefined, '重试次数要重置（新文本 = 新的重试预算）');
   assert.equal(engine.transQueue.length, 1, '不能因此多出一条 backlog');
 });
+
+// ================= T2/T4/T8/T11：translate-api 逐行审查修复 =================
+test('T2 extractTranslation：分段数组 content 也能取到译文', () => {
+  assert.equal(extractTranslation({
+    choices: [{ message: { content: [{ type: 'text', text: 'Hello' }, { type: 'text', text: ' world' }] } }],
+  }), 'Hello world');
+  assert.equal(extractTranslation({ choices: [{ message: { content: ['Hi', ' there'] } }] }), 'Hi there');
+  assert.equal(extractTranslation({ choices: [{ message: { content: [{ type: 'image' }] } }] }), null,
+    '数组里没有文本段时仍返回 null');
+  assert.equal(extractTranslation({ choices: [{ message: { content: { a: 1 } } }] }), null,
+    '其它非字符串形态仍返回 null');
+});
+
+test('T4 normalizeChatUrl：单斜杠 scheme 给明确错误，不破坏无 scheme 的既有默认协议', () => {
+  assert.throws(() => normalizeChatUrl('http:/127.0.0.1:11434'), /地址格式不对/);
+  assert.throws(() => normalizeChatUrl('https:/api.example.com/v1'), /地址格式不对/);
+  // 既有语义不能被改坏：host:port / 单标签主机名 / 带协议的都照旧
+  assert.equal(normalizeChatUrl('127.0.0.1:11434'), 'http://127.0.0.1:11434/v1/chat/completions');
+  assert.equal(normalizeChatUrl('ollama:11434'), 'http://ollama:11434/v1/chat/completions');
+  assert.equal(normalizeChatUrl('http://127.0.0.1:11434'), 'http://127.0.0.1:11434/v1/chat/completions');
+});
+
+test('T8 buildApiRequest：max_tokens 对 Infinity/超大值夹取，不再序列化成 null', () => {
+  const inf = buildApiRequest(baseCfg, '中'.repeat(120), 'zh-en', Infinity).body.max_tokens;
+  assert.ok(Number.isFinite(inf), `必须是有限值（实际 ${inf}）`);
+  assert.ok(inf <= TRANSLATE_TOKENS_CAP * 8);
+  assert.equal(buildApiRequest(baseCfg, 'hi', 'auto', 1e9).body.max_tokens, TRANSLATE_TOKENS_CAP * 8);
+  // 非法值（0/负）仍回落到按输入长度算的预算
+  assert.equal(buildApiRequest(baseCfg, '中'.repeat(120), 'zh-en', -5).body.max_tokens, 300);
+});
+
+test('T11 parseKeyValueLines：整行 URL 当坏行回报，而不是切成垃圾字段', () => {
+  const bad = parseKeyValueLines('http://127.0.0.1:11434/v1\nx-debug: 1');
+  assert.deepEqual(Object.keys(bad.values), ['x-debug']);
+  assert.equal(bad.problems.length, 1, '纯 URL 行必须进 problems（回报"格式不对"）');
+  assert.match(bad.problems[0], /^http:\/\//);
+  // 合法字段名（含 - _ .）不受影响
+  const ok = parseKeyValueLines('api-key: abc\nx.y_z: 1\nnum: 2');
+  assert.deepEqual(Object.keys(ok.values).sort(), ['api-key', 'num', 'x.y_z']);
+  assert.equal(ok.problems.length, 0);
+});
+
+// ================= T1/T3/T5/T6/T9/T10：worker 接线（源码级守卫） =================
+// 为什么只能源码级：translation-worker.ts 顶部 import @huggingface/transformers 并执行
+// `self.onmessage = …`，Node 里既没有 self 也无法构造 Worker；这些接线（epoch 校验、
+// 定时器清理、per-task ignored、预算兜底）一旦被改回旧写法，纯函数测试全绿也发现不了。
+test('T1/T3/T5/T6：worker 的 epoch 校验、竞速定时器清理、per-task ignored、预算兜底', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/translation-worker.ts', import.meta.url), 'utf8');
+
+  // T1：加载的**失败**路径也要按 loadEpoch 作废（成功路径本来就有）
+  const failLogAt = src.indexOf("console.log('[translation-worker] load-fail'");
+  assert.ok(failLogAt >= 0, '必须能找到 load-fail 日志');
+  assert.match(src.slice(failLogAt, failLogAt + 600), /epochAtStart !== loadEpoch/,
+    'load 失败路径必须校验 loadEpoch（否则 RESET 后失败的旧加载会缓存旧错误）');
+
+  // T3：竞速定时器要有句柄，并在 finally 里清掉
+  assert.match(src, /let raceTimer: any = null;/, '竞速定时器必须存句柄');
+  assert.match(src, /raceTimer = setTimeout\(/);
+  assert.match(src, /clearTimeout\(raceTimer\)/, '竞速定时器必须在 finally 清除');
+
+  // T5：不再有模块级 lastIgnored；ignored 按任务传递
+  assert.doesNotMatch(src, /let lastIgnored/, '模块级 lastIgnored 必须删掉（会被放弃的任务污染下一条）');
+  assert.match(src, /const hold: IgnoreSink = \{ ignored: \[\] \};/, '每条任务要有自己的 ignored 桶');
+  assert.match(src, /ignored: hold\.ignored/);
+
+  // T6：0/NaN 不能穿透成 max_new_tokens: 0
+  assert.match(src, /Number\.isFinite\(requested\) && requested > 0/);
+});
+
+test('T9/T10：配置切换清掉陈旧诊断；globalThis.fetch 只包裹一次', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/translation-worker.ts', import.meta.url), 'utf8');
+  assert.match(src, /lastNoModelDebug = null;/, 'TRANSLATION_CONFIG 分支要清掉陈旧诊断');
+  assert.match(src, /let fetchWrapped = false;/, '需要 fetch 包裹守卫');
+  assert.match(src, /if \(fetchWrapped\) \{ setupDone = true; return; \}/, 'setup 重试不能二次包裹 fetch');
+});
