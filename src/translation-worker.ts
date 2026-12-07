@@ -18,7 +18,7 @@ type Pipe = any;
  *  · 'builtin'：下面这套 transformers.js 离线模型（默认，现状不变）
  *  · 'api'    ：用户自己的 OpenAI 兼容 API（/v1），支持自定义 Headers 与请求体字段
  * 两条来源**共用同一个 worker、同一套 TRANSLATE/TRANSLATION 协议** —— 队列、跟句重译、
- * 定稿、seq/epoch 对账、延迟显示都不需要知道用的是哪一种（调度一行不动）。
+ * 定稿、seq/gen 对账、延迟显示都不需要知道用的是哪一种（调度一行不动）。
  */
 let source: 'builtin' | 'api' = 'builtin';
 let apiConfig: ApiConfig | null = null;
@@ -361,9 +361,6 @@ self.onmessage = (e: MessageEvent) => {
   const kind = msg.kind === 'final' ? 'final' : 'stream';
   // seq：所属句序号，原样回传让 offscreen/content 按句路由译文显示位置
   const seq = msg.seq;
-  // epoch：发出时所属的流式代次，原样回传。offscreen 侧用它判断这份中间态译文
-  // 是否已被"定稿/重启"作废（作废的译文继续显示会覆盖刚到的定稿译文）。
-  const epoch = msg.epoch;
   // gen：offscreen 会话代次，原样回传供回包对账（挡跨会话撞号回包）。
   const gen = msg.gen;
   workChain = workChain.then(async () => {
@@ -383,7 +380,7 @@ self.onmessage = (e: MessageEvent) => {
         }),
       ]);
       postMessage({
-        type: 'TRANSLATION', id, kind, seq, epoch, gen,
+        type: 'TRANSLATION', id, kind, seq, gen,
         text, ok: text != null,
         reason: text == null ? 'no-model' : null,
         error: null,
@@ -392,7 +389,7 @@ self.onmessage = (e: MessageEvent) => {
         ignored: lastIgnored,
       });
     } catch (err: any) {
-      postMessage({ type: 'TRANSLATION', id, kind, seq, epoch, gen, text: null, ok: false, reason: 'error', error: err?.message || String(err), test: msg.test, ignored: lastIgnored });
+      postMessage({ type: 'TRANSLATION', id, kind, seq, gen, text: null, ok: false, reason: 'error', error: err?.message || String(err), test: msg.test, ignored: lastIgnored });
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
     }

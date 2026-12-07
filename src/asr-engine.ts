@@ -139,12 +139,10 @@ export class AsrEngine {
   //   1. FINAL（上一句定稿）——用户体验上最重要：句子说完就该看到完整译文；
   //   2. STREAM（当前句实时中间态）——次之，只保留最新一版（旧中间态无意义）；
   //   3. BACKLOG（以往句的迟到定稿补译）——最末，但绝不丢弃。
-  // 旧实现的三个丢译文根因全部由此消除：
+  // 旧实现的两个丢译文根因全部由此消除：
   //   ① translateFinal 绕过队列直接 postMessage → final 与在途 stream 回包乱序，
   //      显示端按 seq 路由时定稿被同一句的旧中间态覆盖（"只有后半句"）；
-  //   ② transPending 只有一个槽，句完成时未翻的中间态直接被置 null 丢弃；
-  //   ③ 流式译文回包后按代次（epoch）整批作废——句子定稿后中间态不再有意义，
-  //      但作废动作把"这句还没翻过"的事实也抹掉了，历史/回看里该句永久无译文。
+  //   ② transPending 只有一个槽，句完成时未翻的中间态直接被置 null 丢弃。
   private translateWorker: Worker | null = null;
   private translateEnabled = false;
   private translateDirection: 'auto' | 'zh-en' | 'en-zh' = 'auto';
@@ -752,10 +750,18 @@ export class AsrEngine {
       // 要查的"翻译出错/缺模型"被挤掉），也会把用户语音内容镜像进 storage.session。
       // 流式交付完全不打日志；定稿只留序号，排障足够。
       if (job.kind !== 'stream') this.log(`[译] 定稿已交付 seq=${job.seq}`);
-    } else if (m.reason === 'no-model' && !this.translateWarned) {
-      this.translateWarned = true;
-      // 保留发布页地址：用户没有其它自助恢复途径，日志是唯一告知渠道（扩展侧原文如此）
-      this.log('翻译不可用：未检测到翻译模型。请在面板"实时翻译"中点击"选择模型"安装官方模型包（github.com/easysub-org/easysub/releases）');
+    } else if (m.reason === 'no-model') {
+      // A23：缺模型是"永久态"，但**不能把句子一起丢掉**：以前这个分支只立告警门（m.error 为 null，
+      // 走不到下面的 requeue），而三条入队路径又都带 `|| translateWarned` 早退 —— 用户导入模型后，
+      // 缺模型期间说完的句子永远补不回来（面板历史缺行、导出 SRT/TXT 缺行）。
+      // 现在按"放弃"同口径记账，`recoverGaveUp()` 会在模型导入/配置变更后把它们重新排队；
+      // `translateWarned` 只负责日志去重与"不再往 worker 送"（见 pumpTranslate）。
+      this.rememberMissedSentence(job.seq, job.text);
+      if (!this.translateWarned) {
+        this.translateWarned = true;
+        // 保留发布页地址：用户没有其它自助恢复途径，日志是唯一告知渠道（扩展侧原文如此）
+        this.log('翻译不可用：未检测到翻译模型。请在面板"实时翻译"中点击"选择模型"安装官方模型包（github.com/easysub-org/easysub/releases）');
+      }
     } else if (m.error) {
       // 坑（盲审 blocker，也是用户"用一会就挂了"的元凶之一）：以前**任何一次**失败都把
       // `translateWarned` 永久立起 → 一次 429/超时/CORS/格式错就把**整场会话**的翻译关停，
@@ -789,6 +795,14 @@ export class AsrEngine {
   // —— 队列泵：worker 空闲时按优先级取下一个任务 ——
   private pumpTranslate() {
     if (!this.translateWorker || !this.translateEnabled || this.inFlight) return;
+    // A23：缺模型（translateWarned）时队列里的任务再提交也只会逐条回 no-model（白跑 N 个往返）。
+    // 这些 seq 已在入队处/回包处记进"待补"账本（rememberMissedSentence），导入模型后
+    // notifyTranslationModelImported → recoverGaveUp 会把它们重新排队。
+    if (this.translateWarned) {
+      this.transQueue.length = 0;
+      this.streamSlot = null;
+      return;
+    }
     // 失败退避窗口内：不提交，等到点了自动再泵一次（见 translateBackoffMs）
     const wait = this.translateNextAttemptAt - Date.now();
     if (wait > 0) {
@@ -858,11 +872,6 @@ export class AsrEngine {
   }
 
   /**
-   * 把「翻译来源」配置推给 worker。
-   * 三处共用：会话配置落地、运行中改设置、点「测试翻译」。**调度完全不知道它的存在** ——
-   * worker 内部按 source 分流，TRANSLATE/TRANSLATION 协议与队列语义一行没改。
-   */
-  /**
    * 单独下发「翻译来源」配置（不经 init）。
    * 为什么需要它：**没跑会话时引擎从没 init() 过** —— 而「测试翻译」恰恰是"还没开始识别，
    * 先试试模型能不能用"的场景。没有这条通道，测试永远按内置模型跑（用户实测报 no-model）。
@@ -888,7 +897,9 @@ export class AsrEngine {
     this.clearTranslateWatchdog();
     this.translateWatchdog = setTimeout(() => {
       this.translateWatchdog = null;
-      if (!this.inFlight) return;
+      // A26：必须校验"超时的就是当前这条" —— 只判 inFlight 是否存在的话，将来某个提交点漏了
+      // arm/clear，就会把**另一条**正在等的任务当超时放弃（连带递增 transGen 作废它的回包）。
+      if (!this.inFlight || this.inFlight.seq !== seq) return;
       this.log(`[译] ${Math.round(TRANSLATE_WATCHDOG_MS / 1000)} 秒没有回包（seq=${seq}）：放行队列继续，翻译恢复`);
       // 放弃在途请求时**递增代次**：那条迟到的回包（可能半截）从此一律对不上号，
       // 不会被后续任务误当成自己的结果（盲审 major）。
@@ -909,6 +920,11 @@ export class AsrEngine {
     }
   }
 
+  /**
+   * 把「翻译来源」配置推给 worker。
+   * 三处共用：会话配置落地、运行中改设置、点「测试翻译」。**调度完全不知道它的存在** ——
+   * worker 内部按 source 分流，TRANSLATE/TRANSLATION 协议与队列语义一行没改。
+   */
   private sendTranslateConfig() {
     if (!this.translateWorker) return;
     try {
@@ -959,10 +975,18 @@ export class AsrEngine {
       // 把「翻译来源」配置推给 worker（测试按钮也要测**当前来源**：选 API 就测 API）
       this.sendTranslateConfig();
       // 测试用 24 个 token 上限：短句足够验证模型可用，避免单线程生成跑满 128 token 久久不返回
-      this.translateWorker!.postMessage({
-        type: 'TRANSLATE', text, direction, kind: 'final',
-        wasmPaths: this.resolveUrl('ort-wasm/'), test: true, maxNewTokens: 24,
-      });
+      try {
+        this.translateWorker!.postMessage({
+          type: 'TRANSLATE', text, direction, kind: 'final',
+          wasmPaths: this.resolveUrl('ort-wasm/'), test: true, maxNewTokens: 24,
+        });
+      } catch (e) {
+        // A25：worker 引用已失效时 postMessage 会抛 —— 本 Promise 的契约是"只 resolve 不 reject"
+        // （调用方 offscreen/web 宿主都没接 .catch），抛出去会变成未处理拒绝，面板则空等 70s。
+        this.log('测试翻译下发失败: ' + e);
+        this.finishTranslateTest({ ok: false, error: 'worker-post-fail' });
+        return;
+      }
       this.translateTestTimer = setTimeout(() => this.finishTranslateTest({ ok: false, error: 'timeout' }), 120000);
     });
   }
@@ -1001,7 +1025,6 @@ export class AsrEngine {
     }
   }
 
-  // —— 翻译状态整体复位：会话停止 / 测试取消 / worker 重建时调用，防上一场任务串场 ——
   /**
    * 把失败/被放弃的翻译任务放回队列（盲审 S1/S2）。
    * 守住"一次只有一条在途"：只是入队，泵仍受 inFlight 与退避窗口约束。
@@ -1055,7 +1078,12 @@ export class AsrEngine {
     if (bl.length <= AsrEngine.BACKLOG_MAX) return;
     const victim = bl[0];
     const vi = this.transQueue.indexOf(victim);
-    if (vi >= 0) this.transQueue.splice(vi, 1);
+    if (vi >= 0) {
+      this.transQueue.splice(vi, 1);
+      // A24：被容量钳掉的补译同样不能"无声消失"——记进同一个"待补"账本，配置/模型变化后
+      // recoverGaveUp() 会把它重新排回来。不发"已放弃"提示：这里只是容量，不是失败耗尽。
+      this.rememberMissedSentence(victim.seq, victim.text);
+    }
   }
 
   /**
@@ -1069,6 +1097,26 @@ export class AsrEngine {
       const oldest = this.gaveUpTextBySeq.keys().next().value as number | undefined;
       if (oldest === undefined) break;
       this.gaveUpTextBySeq.delete(oldest);
+    }
+  }
+
+  /**
+   * 记下"这句话因为外部原因（缺模型 / 补译容量钳制）没翻成"（A23/A24）。统一走既有恢复账本
+   * （`gaveUpFinalBySeq` + `gaveUpTextBySeq`），这样 `recoverGaveUp()`（改配置 / 模型导入 /
+   * 测试通过）就能把它重新排回 backlog —— 不新增第二套恢复机制。
+   * **不发**"已放弃"提示：这不是失败耗尽，只是当次没有可用模型/容量。
+   */
+  private rememberMissedSentence(seq: number, text: string) {
+    if (!text) return;
+    if (this.finalDoneBySeq.has(seq)) return;   // 已有定稿译文，别再标成"待补"
+    this.gaveUpFinalBySeq.add(seq);
+    this.rememberGaveUpText(seq, text);
+    // 只保留"还有原文可补投"的记号：文本账本只留最近 GAVE_UP_TEXT_MAX 句，更早的 seq 已无法
+    // 补投，留着只会让集合随会话时长无限增长（缺模型跑一整场时每句都会记一次）。
+    if (this.gaveUpFinalBySeq.size > AsrEngine.GAVE_UP_TEXT_MAX * 2) {
+      for (const marked of this.gaveUpFinalBySeq) {
+        if (!this.gaveUpTextBySeq.has(marked)) this.gaveUpFinalBySeq.delete(marked);
+      }
     }
   }
 
@@ -1154,6 +1202,7 @@ export class AsrEngine {
     }
   }
 
+  // —— 翻译状态整体复位：会话停止 / 测试取消 / worker 重建时调用，防上一场任务串场 ——
   private resetTranslationState(resetSentenceSeq = true) {
     this.inFlight = null;
     this.transQueue.length = 0;
@@ -1171,6 +1220,10 @@ export class AsrEngine {
     // 用户"改好配置、重启会话"，开头半分钟一个字都不翻，极易被判成随机故障。
     this.resetTranslateBackoff();
     this.translateIgnoredWarned = false;
+    // A23 配套：`translateWarned` 是**会话级**判断（"这场没检测到翻译模型"），必须跨会话复位。
+    // 否则上一场缺模型留下的 true 会让新会话连提交都不提交（队列被 pumpTranslate 直接清空），
+    // 而用户此刻可能已经装好模型 —— 表现为"装完模型重开会话还是不翻译"。
+    this.translateWarned = false;
   }
 
   private destroyTranslateWorker() {
@@ -1185,8 +1238,8 @@ export class AsrEngine {
 
   // 翻译模型（重新）导入后由宿主调用：解除两处"缺模型"的记忆，让正在运行的会话
   // 不重启就能开始出译文。
-  //   ① translateWarned —— 一次性告警门，立起后 translateStream/translateFinal 直接
-  //      早退，不再入队；
+  //   ① translateWarned —— 一次性告警门，立起后 translateStream 早退、translateFinal/
+  //      translateBacklog 改成"记账"（A23），不再往 worker 送；
   //   ② worker 里的加载缓存 —— 缺模/加载失败的结果都被记忆化，转发 RESET_MODEL_CACHE
   //      让下一句重新检查 IndexedDB（模型导入后立即生效）。
   // 若翻译本身没开（worker 不存在），仅复位告警门：下次 INIT 带上翻译开关时自会建 worker。
@@ -1228,7 +1281,9 @@ export class AsrEngine {
       return;
     }
     this.translateWarned = false;
-    this.gaveUpFinalBySeq.clear();   // 重新打开翻译/换配置：清掉放弃集合
+    // 重新打开翻译/换配置：清掉放弃集合并**真的补投**（A8/A23）。这里不能只 clear()——
+    // 缺模型期间/被容量钳掉的句子都记在这个集合里，只清不投等于把它们彻底丢掉。
+    this.recoverGaveUp();
     this.translateFailSinceBySeq.clear();   // A7：失败时钟一并重来，别让旧时间窗立刻再次放弃
     // 换来源/地址/模型都是"用户已经改好配置"：退避必须立刻复位（A3），
     // 否则改完还要空等最多 30 秒才出译文，看起来就是"改了没用"。
@@ -1255,7 +1310,12 @@ export class AsrEngine {
   // worker 下一条立即翻本定稿；同时该句积压的流式任务全部作废。
   private translateFinal(text: string) {
     if (this.gaveUpFinalBySeq.has(this.sentenceSeq)) return;
-    if (!this.translateEnabled || !this.translateWorker || this.translateWarned || !text) return;
+    if (!this.translateEnabled || !this.translateWorker || !text) return;
+    // A23：缺模型期间不能把整句丢掉（以前这里直接 return，整场都补不回来）——记账等恢复。
+    if (this.translateWarned) {
+      this.rememberMissedSentence(this.sentenceSeq, normalizeForTranslate(text));
+      return;
+    }
     const seq = this.sentenceSeq;
     // 坑：不能清 inFlight！worker 里那条 stream 请求还在跑，清了之后泵会把 final
     // 提交上去，stream 回包先到时按 seq 会撞上 final 的在途记账——半截译文被误当
@@ -1270,7 +1330,12 @@ export class AsrEngine {
   }
 
   private translateBacklog(seq: number, text: string) {
-    if (!this.translateEnabled || !this.translateWorker || this.translateWarned || !text) return;
+    if (!this.translateEnabled || !this.translateWorker || !text) return;
+    // A23：缺模型期间的补译请求同样记账（幂等：同句通常已被 translateFinal 记过一次）
+    if (this.translateWarned) {
+      this.rememberMissedSentence(seq, normalizeForTranslate(text));
+      return;
+    }
     if (this.gaveUpFinalBySeq.has(seq)) return;
     // A6：这句的定稿已经交付过、或者已放弃 → 不必再补译。
     // 以前这里比的是 `bestBySeq.get(seq) === normalizeForTranslate(text)` —— bestBySeq 存的是

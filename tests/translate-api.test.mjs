@@ -856,3 +856,100 @@ test('A21：测试回包同样只接受当前 worker 来的（来源门在 test 
   assert.equal(seen[0].text, 'Hi');
   assert.equal(engine.translateTestResolver, null, '结算后 resolver 必须清空');
 });
+
+// ================= A23/A24：缺模型与容量钳制也要记账（不能无声丢掉句子） =================
+test('A23：no-model 回包按放弃记账、期间新句子也不丢；导入模型后能补投', (t) => {
+  const { engine, sent } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.transQueue.push({ kind: 'final', seq: 1, text: 'hello', at: Date.now() });
+  engine.pumpTranslate();
+  engine.handleWorkerMessage({
+    type: 'TRANSLATION', seq: 1, gen: engine.transGen, kind: 'final',
+    ok: false, reason: 'no-model', error: null, text: null,
+  });
+
+  assert.equal(engine.translateWarned, true, '仍然要立告警门（只负责日志去重/不再送 worker）');
+  assert.equal(engine.gaveUpFinalBySeq.has(1), true, 'no-model 的句子必须记账（以前直接蒸发）');
+  assert.equal(engine.gaveUpTextBySeq.get(1), 'hello', '要留存原文供恢复补投');
+  assert.equal(engine.transQueue.length, 0, 'no-model 不该把任务塞回队列空转');
+
+  // 缺模型期间后续句子的定稿：以前 translateFinal 直接 return → 整场补不回来
+  engine.sentenceSeq = 2;
+  engine.translateFinal('world');
+  assert.equal(engine.gaveUpFinalBySeq.has(2), true, '缺模型期间的后续句子也要记账');
+  assert.equal(engine.transQueue.length, 0, '缺模型期间不往 worker 送（不再空跑往返）');
+
+  // 用户导入模型
+  const before = sent.filter((m) => m.type === 'TRANSLATE').length;
+  engine.notifyTranslationModelImported();
+  assert.equal(engine.translateWarned, false, '告警门要复位');
+  assert.equal(engine.gaveUpFinalBySeq.size, 0, '恢复后放弃集合清空');
+  const posted = sent.filter((m) => m.type === 'TRANSLATE');
+  assert.equal(posted.length, before + 1, '立刻补投一条（串行，一条一条来）');
+  assert.equal(posted[posted.length - 1].seq, 1, '按 seq 升序先补最早的');
+  assert.ok(engine.transQueue.some((j) => j.seq === 2 && j.kind === 'backlog'),
+    '第二句排在队列里等下一轮');
+});
+
+test('A24：backlog 超出容量被钳掉时记账，配置变化后能补投', (t) => {
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  // 占住在途槽：本用例只看队列容量与记账，不让 pump 把任务取走
+  engine.inFlight = { kind: 'stream', seq: 999, text: 'busy', origin: 'stream' };
+  engine.sentenceSeq = 100;
+  const MAX = AsrEngine.BACKLOG_MAX;
+  for (let i = 1; i <= MAX + 2; i++) engine.translateBacklog(i, 'line ' + i);
+
+  assert.equal(engine.transQueue.filter((j) => j.kind === 'backlog').length, MAX,
+    '容量钳制语义不变（只留 MAX 条）');
+  assert.equal(engine.gaveUpFinalBySeq.has(1), true, '被钳掉的最老补译必须记账（否则永久缺译文）');
+  assert.equal(engine.gaveUpTextBySeq.get(1), 'Line 1', '并留存原文，供恢复时补投');
+
+  // ① 队列仍然满时恢复：补投进去的"老 seq"会被容量钳制立刻再钳掉（丢最老的策略没变），
+  //    但**会重新记账**——信息不丢，等有空间时还能再补。这一点是这条修复的关键。
+  engine.inFlight = null;
+  engine.setTranslateApiSettings({
+    source: 'api', base: DEFAULT_API_BASE, model: 'qwen2.5:7b',
+    key: '', headersText: '', bodyText: '', reasoning: '',
+  });
+  assert.equal(engine.gaveUpFinalBySeq.has(1), true,
+    '满队列时恢复会被再次钳制，但必须重新记账（不能把"这句没翻"的事实弄丢）');
+
+  // ② 队列腾出空间后（模拟前面几句已经跑完），下一次配置变化就能把它真正补回去
+  engine.inFlight = null;
+  engine.transQueue.splice(0, 2);
+  engine.setTranslateApiSettings({
+    source: 'api', base: DEFAULT_API_BASE, model: 'qwen2.5:7b',
+    key: '', headersText: '', bodyText: '', reasoning: '',
+  });
+  assert.ok(engine.transQueue.some((j) => j.seq === 1 && j.kind === 'backlog')
+    || engine.inFlight?.seq === 1, '被钳掉的句子应被补回（队列或在途）');
+});
+
+test('A25：postMessage 抛错时测试翻译立刻失败，而不是 reject/空等 70 秒', async (t) => {
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  // 模拟"worker 引用已失效"：postMessage 直接抛（真实场景里 terminate 后的 Worker 句柄）
+  engine.translateWorker = { postMessage() { throw new Error('dead-worker'); } };
+  const r = await engine.testTranslate('hello', 'auto');   // 不 catch：本契约是只 resolve
+  assert.equal(r.ok, false);
+  assert.equal(r.error, 'worker-post-fail', '要给出可读错误码，而不是未处理拒绝');
+});
+
+test('A26：看门狗只放弃它自己那条任务（seq 不匹配时不误杀）', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.transQueue.push({ kind: 'final', seq: 7, text: 'seven', at: Date.now() });
+  engine.pumpTranslate();
+  assert.equal(engine.inFlight?.seq, 7);
+  const genBefore = engine.transGen;
+  // 防御场景：看门狗属于 seq=7，但在途记账已被换成 seq=8（某提交点漏了 arm/clear 才会发生）
+  engine.inFlight = { kind: 'final', seq: 8, text: 'eight', origin: 'final', attempts: 0 };
+
+  t.mock.timers.tick(TRANSLATE_WATCHDOG_MS);
+
+  assert.equal(engine.inFlight?.seq, 8, 'seq 不匹配时不能把当前在途任务当超时放弃');
+  assert.equal(engine.transGen, genBefore, '也不能递增代次（否则会作废这条任务的回包）');
+  assert.equal(engine.transQueue.some((j) => j.seq === 8), false, '不应把 seq=8 重投进队列');
+});
