@@ -330,6 +330,8 @@ const strings: Record<string, Record<string, string>> = {
     webTitleSuffix: '网页版',
     webNoIsolation: '当前页面未处于「跨源隔离」状态，识别引擎起不来（它需要共享内存）。这不是你能修的（本页缺少 COOP/COEP 响应头）：可以先按 F5 刷新本页再点「开始」，或换个浏览器标签重开本页；仍然不行的话，请用浏览器扩展版，或把本提示里关于响应头的那句发给部署这个网页的人。部署方需要：让 coi-serviceworker.js 与 index.html 同目录，或直接下发 Cross-Origin-Opener-Policy: same-origin 与 Cross-Origin-Embedder-Policy: require-corp 。',
     webParkRefused: '本次会话已开始，但浏览器不允许网页调整自己的窗口位置/大小（只有脚本打开的窗口可以）。字幕浮窗在屏幕下方，如果它被本页挡住，手动把本页最小化或挪开即可。',
+    // 台账 WP2：让位时没等到浮窗握手（不是浏览器限制，不能复用上一句的措辞）
+    webPeerWaitTimeout: '本次会话已开始，但字幕浮窗还没有连上（首次打开可能较慢），面板没能自动让开、可能挡住字幕。稍等片刻后若浮窗出现并正常显示，可继续使用；若一直没有，请检查浮窗是否被浏览器拦截或关闭后重新开始。',
     webPopupBlocked: '字幕浮窗被浏览器拦截了（本页的弹窗被阻止）。识别已开始但没有显示端，请允许本页弹出窗口后重新开始。',
     webSubtitleLost: '字幕浮窗已失去连接（窗口被关闭或被导航到其它页面），识别已停止。点「开始」可重新开始。',
     // 网页版置顶（画中画）后原窗缩成小壳，里面说明字幕在哪 —— 否则桌面上只剩一块纯黑空窗
@@ -652,6 +654,8 @@ const strings: Record<string, Record<string, string>> = {
     webTitleSuffix: 'Web',
     webNoIsolation: 'This page is not cross-origin isolated, so the recognition engine cannot start (it needs shared memory). This is not something you can fix (the page lacks the COOP/COEP headers): press F5 to reload, then press Start again, or reopen the page in a fresh tab; if it still fails, use the browser extension, or send the header part of this message to whoever deploys this page. Deployer: serve coi-serviceworker.js next to index.html, or send Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp .',
     webParkRefused: 'Recognition started, but the browser does not let a web page move or resize its own window (only script-opened windows can be moved). The subtitle window is at the bottom of the screen — if this page covers it, just minimize or move this page.',
+    // WP2: the subtitle window did not handshake in time — that is not a browser window-moving restriction.
+    webPeerWaitTimeout: 'Recognition started, but the subtitle window has not connected yet (the first open can be slow), so this panel could not step aside and may cover the subtitles. Wait a moment: if the window shows up and displays subtitles, keep using it; if it never appears, check whether the browser blocked it, or close it and start again.',
     webPopupBlocked: 'The subtitle window was blocked by the browser (pop-ups are blocked for this page). Recognition started but there is no display surface — allow pop-ups for this page and start again.',
     webSubtitleLost: 'Lost the connection to the subtitle window (it was closed or navigated away) — recognition stopped. Press Start to begin again.',
     // After pinning (Picture-in-Picture), the original window shrinks to a small shell that says

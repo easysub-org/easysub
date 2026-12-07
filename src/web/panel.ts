@@ -57,6 +57,9 @@ const PARK_RESTORE_KEY = 'easysub_park_restore';
 interface ParkRect { x: number; y: number; w: number; h: number }
 
 let parked = false;
+// 台账 WP2：让位可能由"会话开始"与"浮窗握手完成"两处同时触发，必须防重入 ——
+// 否则两个在途让位会互相 undo（后一个把前一个刚挪好的窗口还原回去）。
+let parkInFlight = false;
 let restoreGeom: ParkRect | null = null;
 // 让位代次：每次开始让位 +1；停止（restorePanelWindow）也 +1，作废在途的让位
 // （否则"停止时归还几何"跑在让位完成之前，面板会卡在右上角小窗里永远回不来）。
@@ -127,7 +130,15 @@ async function parkedOk(r: ParkRect): Promise<boolean> {
 // 代劳时顺带把"原尺寸"也交给它记住：这样用户若直接关掉字幕浮窗（会话随之结束），
 // 浮窗会在自己消失前把面板还原——否则面板永远卡在右上角的小窗里（它自己挪不动，
 // 而唯一能替它挪的对端已经没了）。
-async function parkPanelWindow(restoreOverride?: ParkRect): Promise<void> {
+// 台账 WP2：让位有两个触发点（会话开始 / 浮窗握手完成），必须防重入 —— 用一层薄包装把
+// "在途标记"收在这里，真正的让位逻辑在 parkPanelWindowCore（body 不缩进、保持最小 diff）。
+function parkPanelWindow(restoreOverride?: ParkRect): Promise<void> {
+  if (parked || parkInFlight) return Promise.resolve();
+  parkInFlight = true;
+  return parkPanelWindowCore(restoreOverride).finally(() => { parkInFlight = false; });
+}
+
+async function parkPanelWindowCore(restoreOverride?: ParkRect): Promise<void> {
   if (parked) return;
   const rect = parkedRect();
   if (!rect) return;
@@ -151,7 +162,9 @@ async function parkPanelWindow(restoreOverride?: ParkRect): Promise<void> {
 
   // 本页自己挪不动（普通标签页）。等浮窗握手完成后请它代劳——它是 window.open
   // 出来的脚本窗口，有权调整窗口几何，且 opener 指向本页，可以直接代调。
-  if (await waitForPeer(PEER_WAIT_MS)) {
+  // 记录显示器是否在等待窗口内连上：用于区分"浮窗还没就绪"与"浏览器真的不让挪窗"
+  const peerReady = await waitForPeer(PEER_WAIT_MS);
+  if (peerReady) {
     if (stale()) { undo(); return; }
     sendToPeer({ type: '__park_host', rect, restore: before });
     if (await parkedOk(rect)) {
@@ -160,21 +173,37 @@ async function parkPanelWindow(restoreOverride?: ParkRect): Promise<void> {
       return;
     }
   }
+  // 台账 WP1：这里以前是裸 return ——代次作废时不还原面板；且下面失败分支也不还原，
+  // 于是面板停在小窗而 parked=false / restoreGeom 无人消费 → 永久卡在右上角小窗。
+  if (stale()) { undo(); return; }
+
+  // 台账 WP1：警告/还原前再查一次几何。代挪请求是异步的，可能刚好在最后一次校验之后
+  // 才生效；已经到位就正常记账，不要把已经挪好的窗口再还原回去。
+  if (await parkedOk(rect)) {
+    if (stale()) { undo(); return; }
+    markParked(before);
+    return;
+  }
+
+  // 台账 WP1：确认本页与代挪都没能让窗口到位 → 无条件还原面板几何（本页挪得动就挪，
+  // 挪不动时请浮窗代劳）。这是"不把用户卡在小窗里"的唯一保证。
+  undo();
   if (stale()) return;
 
   if (!parkRefusedWarned) {
     parkRefusedWarned = true;
+    // 台账 WP2：把"浮窗还没连上"与"浏览器拒绝挪窗"分开说 —— 前者不是浏览器限制，
+    // 用 webParkRefused 会误导用户去怀疑浏览器。两条都按"原因键"记账（见 webNoteWarning）。
+    const warnKey = peerReady ? 'webParkRefused' : 'webPeerWaitTimeout';
     // 先记账再渲染：随后任何一次 applyLang 都不能把这条原因冲掉（见 webNoteWarning）
-    webNoteWarning = 'webParkRefused';
-    // 真实浏览器限制，不是故障：字幕浮窗本身完全正常，只是本页不能自动让位。
-    // 如实说明并给出用户自己能做的动作，而不是假装挪过了。
+    webNoteWarning = warnKey;
     void getLang().then((lang) => {
-      const text = tSync(lang, 'webParkRefused');
+      const text = tSync(lang, warnKey);
       emitLog(text);
       // 单行日志区会被引擎日志立刻冲掉；常驻说明区才是用户读得到的位置
       const note = document.getElementById('webNote');
       if (note) { note.textContent = text; note.style.borderColor = '#f0a020'; }
-    });
+    }).catch(() => {});
   }
 }
 
@@ -188,6 +217,9 @@ function markParked(before: ParkRect) {
   try { sessionStorage.setItem(PARK_RESTORE_KEY, JSON.stringify(before)); } catch { /* 隐私模式等 */ }
   // 若上一次让位失败在说明区留了警告，这次成功就把它撤掉
   resetWebNote();
+  // 台账 WP3：失败闸门也要复位 —— 否则"失败→成功→再失败"的第二次失败完全静默
+  //（既无说明区文案也无日志）。markParked 就是"问题消失"的唯一信号，在这里复位最合适。
+  parkRefusedWarned = false;
 }
 
 // 字幕浮窗刷新/重新握手后的让位自愈：
@@ -281,7 +313,7 @@ function openSubtitleWindow(): Window | null {
       emitLog(text);
       const note = document.getElementById('webNote');
       if (note) { note.textContent = text; note.style.borderColor = '#f0a020'; }
-    });
+    }).catch(() => {});
     return null;
   }
   // 开窗成功 = "弹窗被拦截"这个问题已经消失：撤掉那条警告（只撤它，别误清让位警告）
@@ -305,6 +337,9 @@ initChannel('panel', (msg) => {
   // 顺带补当前句：浮窗刚开/刚刷新时字幕区是空的，不补这一段要等用户说下一句才有字
   //（扩展侧由 background 在开窗后发 RESEND_CURRENT_TEXT，Web 版由这里对应）。
   resendCurrentText();
+  // 台账 WP2：慢设备上首次让位可能等超时（那时只写了警告、parked 仍为 false），
+  // 等新文档终于握手成功时补一次让位 —— 否则整场会话面板都压住字幕浮窗。
+  if (isSessionActive() && subtitleWantOpen && !parked) void parkPanelWindow();
   // 若本场会话本应让位、但 F5 已把面板几何还原（或 __subtitle_closed 在卸载竞态中
   // 丢了），趁新文档握手成功补一次让位。
   reparkAfterSubtitleReconnect();
@@ -321,7 +356,7 @@ setPeerLostHandler(() => {
   // 只有会话真的在跑才收尾：空闲时浮窗失联（用户自己导航走了）不该报"识别已停止"
   if (!isSessionActive()) return;
   stopSession();
-  void getLang().then((lang) => emitLog(tSync(lang, 'webSubtitleLost')));
+  void getLang().then((lang) => emitLog(tSync(lang, 'webSubtitleLost'))).catch(() => {});
 });
 
 // —— 会话生命周期钩子（面板窗口几何 + 字幕浮窗开关）——
@@ -560,13 +595,13 @@ function renderReadinessHint(reason: string | null, lang: string) {
 }
 
 const startupReason = readinessReason();
-void getLang().then((lang) => renderReadinessHint(startupReason, lang));
+void getLang().then((lang) => renderReadinessHint(startupReason, lang)).catch(() => {});
 
 // 把常驻说明区恢复成"环境/模型提示"。让位失败时说明区被借去放警告，让位成功后
 // 由 markParked 调它撤掉警告、还原常规提示。
 function resetWebNote() {
   webNoteWarning = null;
-  void getLang().then((lang) => renderReadinessHint(startupReason, lang));
+  void getLang().then((lang) => renderReadinessHint(startupReason, lang)).catch(() => {});
 }
 
 // 隔离态就绪后（coi-serviceworker 触发的那次自动刷新之后）页面自然重启，
