@@ -172,6 +172,8 @@ const strings: Record<string, Record<string, string>> = {
     hotwordsNextRun: '热词从下一次启动识别会话开始生效；保存后需重新开始一次识别。',
     hotwordsSave: '保存',
     hotwordsSaved: '已保存',
+    // 台账 P7：写入失败必须如实说，不能谎报"已保存"（Web 配额满/隐私模式会写失败）
+    hotwordsSaveFailed: '保存失败（浏览器存储不可写：可能已满或处于无痕/受限模式）',
     hotwordsCount: '{n} 条',
     close: '关闭',
     // —— 语音识别模型缺失引导（nomodel 版安装包，窗中窗）——
@@ -263,6 +265,8 @@ const strings: Record<string, Record<string, string>> = {
     helperPairBody: '「易字幕本机助手」窗口里有一个 6 位配对码，输入它即可完成配对（只需一次，之后本浏览器长期有效）。',
     helperPairCodeLabel: '配对码',
     helperPairSubmit: '配对并开始',
+    // 台账 P3：配对提交期间按钮置灰并换文案（探测+POST 数百毫秒起步，防双击重复提交）
+    helperPairSubmitting: '配对中…',
     helperPairCancel: '取消',
     helperPairSuccess: '配对成功，正在开始识别…',
     helperPairErrBadCode: '配对码不正确，请对照助手窗口重新输入',
@@ -508,6 +512,7 @@ const strings: Record<string, Record<string, string>> = {
     hotwordsNextRun: 'Hotwords apply from the next recognition session; restart recognition after saving.',
     hotwordsSave: 'Save',
     hotwordsSaved: 'Saved',
+    hotwordsSaveFailed: 'Save failed — browser storage is not writable (full, private/incognito, or restricted)',
     hotwordsCount: '{n} item(s)',
     close: 'Close',
     // —— ASR model missing guide (nomodel package, window-in-window) ——
@@ -592,6 +597,7 @@ const strings: Record<string, Record<string, string>> = {
     helperPairBody: 'The EasySub Helper window shows a 6-character pair code. Enter it once — this browser stays paired afterwards.',
     helperPairCodeLabel: 'Pair code',
     helperPairSubmit: 'Pair and start',
+    helperPairSubmitting: 'Pairing…',
     helperPairCancel: 'Cancel',
     helperPairSuccess: 'Paired, starting recognition…',
     helperPairErrBadCode: 'Wrong pair code — check the helper window and try again',

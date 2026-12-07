@@ -353,34 +353,53 @@ function showHelperPairError(text: string) {
   helperPairErrEl.textContent = text;
   helperPairErrEl.hidden = false;
 }
+//: 台账 P3：配对提交期的重入闸。整段是"重探 → POST /api/pair → 写令牌 → 关模态"，
+//: 全程数百毫秒起步且没有任何进行中状态 —— 双击会发出两次配对请求；第二次通常拿不到成功，
+//: 而 showHelperPairError 会把错误写进**已经关掉**的模态，用户只看到"按钮点了没反应"。
+let helperPairing = false;
 async function submitHelperPair() {
-  // **提交前无条件重探**：配对框打开后助手可能重启/漂移端口，拿缓存的 helperInfo.port 去提交
-  // 会连到死端口，用户看到的是"没探测到助手"这种误导性错误、而且失败后不重探、只能取消重来
-  // （独立审查抓的）。重探一次 ~几百毫秒，换来端口与"是否已配对"都是新的。
-  await detectHelper(true);
-  const port = helperInfo?.port;
-  const code = (helperPairCodeEl?.value || '').trim();
-  if (!port) { showHelperPairError(tSync(currentLang, 'helperNotFound')); return; }
-  if (!code) {
-    // 坑（全盲审查指出）：空码以前是静默 return——按钮像坏了。给一行错误 + 把焦点放回输入框。
-    showHelperPairError(tSync(currentLang, 'helperPairEmptyCode'));
-    helperPairCodeEl?.focus();
-    return;
+  if (helperPairing) return;
+  const submitBtn = $opt('helperPairSubmit') as HTMLButtonElement | null;
+  helperPairing = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = tSync(currentLang, 'helperPairSubmitting');
   }
-  if (helperPairErrEl) helperPairErrEl.hidden = true;
-  const res = await pairHelper(port, code);
-  if (!res.ok) {
-    // 前端按助手的稳定 code 渲染自己的文案（message 只是桌面端语言的兜底）
-    showHelperPairError(helperErrorMessage(res.code, res.message, currentLang));
-    return;
+  try {
+    // **提交前无条件重探**：配对框打开后助手可能重启/漂移端口，拿缓存的 helperInfo.port 去提交
+    // 会连到死端口，用户看到的是"没探测到助手"这种误导性错误、而且失败后不重探、只能取消重来
+    // （独立审查抓的）。重探一次 ~几百毫秒，换来端口与"是否已配对"都是新的。
+    await detectHelper(true);
+    const port = helperInfo?.port;
+    const code = (helperPairCodeEl?.value || '').trim();
+    if (!port) { showHelperPairError(tSync(currentLang, 'helperNotFound')); return; }
+    if (!code) {
+      // 坑（全盲审查指出）：空码以前是静默 return——按钮像坏了。给一行错误 + 把焦点放回输入框。
+      showHelperPairError(tSync(currentLang, 'helperPairEmptyCode'));
+      helperPairCodeEl?.focus();
+      return;
+    }
+    if (helperPairErrEl) helperPairErrEl.hidden = true;
+    const res = await pairHelper(port, code);
+    if (!res.ok) {
+      // 前端按助手的稳定 code 渲染自己的文案（message 只是桌面端语言的兜底）
+      showHelperPairError(helperErrorMessage(res.code, res.message, currentLang));
+      return;
+    }
+    helperSession = { port, token: res.token, label: res.label, pairedAt: Date.now() };
+    await saveHelperSession(helperSession);
+    hideHelperPairModal();
+    log(tSync(currentLang, 'helperPairSuccess'));
+    const cont = helperContinuation;
+    helperContinuation = null;
+    if (cont) cont();
+  } finally {
+    helperPairing = false;
+    if (submitBtn) submitBtn.disabled = false;
+    // 恢复「配对并开始」（成功时模态已隐藏，这步无害；失败时按钮必须回到可点状态）；
+    // fillHelperPairText 不碰错误行，所以失败原因仍然留在卡片上。
+    fillHelperPairText();
   }
-  helperSession = { port, token: res.token, label: res.label, pairedAt: Date.now() };
-  await saveHelperSession(helperSession);
-  hideHelperPairModal();
-  log(tSync(currentLang, 'helperPairSuccess'));
-  const cont = helperContinuation;
-  helperContinuation = null;
-  if (cont) cont();
 }
 if (helperPairModal) {
   $opt('helperPairSubmit')?.addEventListener('click', () => { void submitHelperPair(); });
@@ -557,6 +576,13 @@ let lastPreviewText = '';
 // 精确配对；不持久化（storage 侧历史由 bg 按"尾部偏移"归位，见 background.ts 注释）
 interface TranscriptEntry { text: string; ts: number; tr?: string; seq?: number }
 let transcriptEntries: TranscriptEntry[] = [];
+// 台账 P2：历史字幕的"装载"(loadTranscript) 与"宿主推送"(SENTENCE_DONE) 是两条并行路径。
+// 装载是整体赋值，所以装载完成前到达的句子必须单独留一份、装载时合并回来 —— 否则运行中
+// 打开面板时 `storage.get` 落地会把刚到的那句抹掉（列表"少一句"，导出/复制跟着少）。
+let transcriptLoaded = false;
+const pendingTranscript: TranscriptEntry[] = [];
+//: 装载代次：用户点「清空」时 +1，作废在途装载（否则清空后旧快照又被读回列表）。
+let transcriptLoadGen = 0;
 // 本 popup 生命周期内见过的最大句序号：SENTENCE_DONE 的 seq 回绕（小于等于它）
 // 即"用户重启了会话"，旧条目的 seq 全部作废（见 SENTENCE_DONE 分支注释）
 let maxSeqSeen = 0;
@@ -767,8 +793,10 @@ async function loadPrefs() {
   // 禁用会让用户不知道发生了什么；而且 Linux 上「系统音频」本来就是可选但会给出解释的。
   updateSourceHint();
   if (prefs.fontSize) {
-    fontSizeSlider.value = String(prefs.fontSize);
-    fontSizeLabel.textContent = String(prefs.fontSize);
+    // 台账 P6：`<input type=range min=18 max=72>` 会把越界 value **静默夹取**，而 label 照抄
+    // 原值 → 读数（如 12/96）与滑块位置（18/72）不一致，用户下次拖动会从被夹取的位置起跳。
+    // 统一走 syncFontSizeFromHost（夹取 + 读数字号 + 重画滑杆填充，与浮窗 A± 回流同一份实现）。
+    syncFontSizeFromHost(Number(prefs.fontSize));
   }
   chkShowPrev.checked = prefs.showPrev !== false;
   // 新功能开关默认开（!== false），与 savePrefs 的合并语义配合：
@@ -1243,9 +1271,19 @@ async function refreshHotwordsStatus() {
 }
 
 function saveHotwords() {
-  storage.set({ [HOTWORDS_KEY]: parseHotwords() }).catch(() => {});
-  hotwordsSaveLabel.textContent = tSync(currentLang, 'hotwordsSaved');
-  setTimeout(() => { hotwordsSaveLabel.textContent = tSync(currentLang, 'hotwordsSave'); }, 1600);
+  // 台账 P7：以前是"先显示已保存"的乐观提示 —— 存储写失败（Web 配额满/隐私模式，
+  // platform.storage.set 现在会 reject）时用户看到"已保存"、下次打开却全没了，
+  // 而 hotwordsNextRun 还承诺"下次启动生效"。改成按**写入结果**给提示。
+  const label = hotwordsSaveLabel;
+  const restore = () => { label.textContent = tSync(currentLang, 'hotwordsSave'); };
+  storage.set({ [HOTWORDS_KEY]: parseHotwords() }).then(() => {
+    label.textContent = tSync(currentLang, 'hotwordsSaved');
+    setTimeout(restore, 1600);
+  }).catch(() => {
+    label.textContent = tSync(currentLang, 'hotwordsSaveFailed');
+    // 失败提示留久一点（用户需要时间读到并去清空配额/换浏览器模式）
+    setTimeout(restore, 2600);
+  });
   refreshHotwordsStatus();
 }
 
@@ -1321,16 +1359,23 @@ function buildExport(): { name: string; content: string; mime: string } {
   }
   if (fmt === 'srt') {
     // 时标按首条有效 ts 为原点偏移；legacy ts=0 条目无真实时刻，顺延上一条结束 +0.5s
+    // 台账 P4：结束时刻**不能恒为 +2s** —— 识别句间隔经常小于 2 秒，写死就会出现
+    // cue 重叠（播放器里两条字幕互相顶掉）。分两遍：先算每条起点，再按"下一条起点"截断。
+    const starts: number[] = [];
     let prevEnd = 0;
-    let cue = 1;
-    const blocks: string[] = [];
     for (const e of entries) {
       const start = e.ts && baseTs ? (e.ts - baseTs) / 1000 : prevEnd + (prevEnd ? 0.5 : 0);
-      const end = start + 2;
-      prevEnd = end;
-      blocks.push(`${cue}\n${fmtClockMmm(start)} --> ${fmtClockMmm(end)}\n${e.text}${withTr && e.tr ? '\n' + e.tr : ''}\n`);
-      cue++;
+      starts.push(start);
+      prevEnd = start + 2;
     }
+    const blocks: string[] = [];
+    entries.forEach((e, i) => {
+      const start = starts[i];
+      const next = starts[i + 1];
+      // 下一条起点更近就用它收尾；没有下一条/起点不递增（同一时刻的条目）时退回 +2s
+      const end = Math.min(start + 2, next !== undefined && next > start ? next : start + 2);
+      blocks.push(`${i + 1}\n${fmtClockMmm(start)} --> ${fmtClockMmm(end)}\n${e.text}${withTr && e.tr ? '\n' + e.tr : ''}\n`);
+    });
     return { name: `easysub-${stamp()}.srt`, mime: 'text/plain', content: blocks.join('\n') };
   }
   // txt
@@ -1775,14 +1820,38 @@ unsupModal.onclick = (e) => {
   if (e.target === unsupModal) hideUnsupportedModal();
 };
 
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !unsupModal.hidden) hideUnsupportedModal();
-  // Esc 关确认框 = 取消本次启动（与点「取消」按钮同语义）
-  if (e.key === 'Escape' && !sysPickModal.hidden) {
+/**
+ * 台账 P8：Esc 关闭**当前最上层**的模态。
+ *
+ * 以前只有「不支持系统音频」「选择器确认」两处接了 Esc —— 麦克风错误框、助手配对框、
+ * 助手离线框打开后，键盘/读屏用户按 Esc 毫无反应，只能 Tab 逐个找按钮（助手离线框的
+ * 关闭按钮还在卡片底部，遮罩又把焦点挡在外面）。这里统一按"后打开的在上层"倒序处理：
+ * 配对框可能叠在离线框之上（配对提交失败后回到离线框），所以它排前面。
+ * 返回 true 表示"这次 Esc 已被某个模态消费"。
+ */
+function closeTopModal(): boolean {
+  if (helperPairModal && !helperPairModal.hidden) {
+    // 与「取消」按钮同语义：放弃本次启动，停在停止态（不能静默继续跑一场静音会话）
+    helperContinuation = null;
+    hideHelperPairModal();
+    updateSourceHint();
+    setStatus('Stopped');
+    return true;
+  }
+  if (helperOfflineModal && !helperOfflineModal.hidden) { hideHelperOfflineModal(); return true; }
+  if (!micErrModal.hidden) { micErrModal.hidden = true; return true; }
+  if (!unsupModal.hidden) { hideUnsupportedModal(); return true; }
+  if (!sysPickModal.hidden) {
+    // Esc 关确认框 = 取消本次启动（与点「取消」按钮同语义）
     hideSysPickModal();
     sysPickContinuation = null;
     setStatus('Stopped');
+    return true;
   }
+  return false;
+}
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeTopModal();
 });
 
 const LOCK_SVG_UNLOCKED = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8.5 11V7a3.5 3.5 0 0 1 6.5-2"/></svg>';
@@ -2397,10 +2466,13 @@ btnLang.onclick = async () => {
 };
 
 async function loadTranscript() {
+  const gen = ++transcriptLoadGen;
   const r = await storage.get(TRANSCRIPT_KEY);
+  // 台账 P2：装载期间用户点了「清空」—— 这份快照已作废，丢弃（否则清空后旧内容又被读回）
+  if (gen !== transcriptLoadGen) return;
   // 坑：legacy 纯字符串与新版 {text,ts} 可能混存，读取必须懒归一化（同 bg 逻辑），
   // 否则老用户升级后首次打开 popup 就在渲染层炸 undefined
-  transcriptEntries = ((r[TRANSCRIPT_KEY] as unknown[]) || []).map(e => {
+  const loaded: TranscriptEntry[] = ((r[TRANSCRIPT_KEY] as unknown[]) || []).map(e => {
     if (typeof e === 'string') return { text: e, ts: 0 };
     const o = e as any;
     return {
@@ -2415,7 +2487,28 @@ async function loadTranscript() {
   // 生效——否则本场第一句的译文可能挂到上一场同号的句子上。
   // maxSeqSeen 保持 0（不是回填历史最大值）：回填的话，本场前几句会满足 seq <= maxSeqSeen
   // 而被误判成"会话重启回绕"，把本场条目的 seq 一起抹掉，反而造成译文错位。
-  transcriptEntries.forEach(e => { delete e.seq; });
+  loaded.forEach(e => { delete e.seq; });
+  // 台账 P2：把装载期间宿主推来的句子合并回来 —— 宿主也在并行落库，同一句可能"既在快照里、
+  // 又在 pending 里"，所以有时标按 ts 去重、无时标按文本去重。pending 的条目**保留 seq**
+  //（本场译文要按它配对；只有历史条目才抹 seq，见上）。
+  const keyOf = (e: TranscriptEntry) => (e.ts > 0 ? 'ts:' + e.ts : 'text:' + e.text);
+  const seen = new Set(loaded.map(keyOf));
+  for (const e of pendingTranscript) {
+    const key = keyOf(e);
+    if (seen.has(key)) {
+      // 这句已经落库了：装载时按"历史条目"抹掉了 seq，但它其实是本场的句子 ——
+      // 把 pending 里的 seq 补回去，否则它的定稿译文会走"末条无译文"兜底而可能挂错句。
+      const hit = loaded.find(x => keyOf(x) === key);
+      if (hit && e.seq) hit.seq = e.seq;
+      continue;
+    }
+    seen.add(key);
+    loaded.push(e);
+  }
+  pendingTranscript.length = 0;
+  if (loaded.length > TRANSCRIPT_MAX) loaded.splice(0, loaded.length - TRANSCRIPT_MAX);
+  transcriptEntries = loaded;
+  transcriptLoaded = true;
   renderTranscript();
 }
 
@@ -2531,6 +2624,11 @@ btnCopy.onclick = async () => {
 };
 
 btnClear.onclick = () => {
+  // 台账 P2：作废在途的 loadTranscript（否则清空后那份旧快照会把内容读回来），并丢掉
+  // 还没合并的 pending 推送 —— 与日志窗"清空即原子"同一套处理。
+  transcriptLoadGen++;
+  transcriptLoaded = true;
+  pendingTranscript.length = 0;
   transcriptEntries = [];
   // 走 transcript-store 的串行队列：直接 storage.remove 会与 bg/宿主正在排队的
   // appendTranscript（get→push→set）交错——remove 落在读之后写之前，那一句就被写回来了，
@@ -2821,6 +2919,11 @@ function pushTranslateLive() {
 }
 
 function buildTranslateNotice() {
+  // 台账 P1：显隐**只有一个主人** = updateTranslateUi()（按实时翻译开关）。
+  // 本函数只负责"有没有内容"，不许自己改 display —— 它会被 applyLang 无条件调用
+  //（以及语言切换），以前 API 分支在这里擅自 `display=''`，于是"翻译关掉 + 来源=API +
+  // 模型名空"的用户切一次语言就能看见提示，跟关着的开关自相矛盾。
+  if (!chkTranslate.checked) { translateNotice.style.display = 'none'; return; }
   translateNotice.textContent = '';
   // API 模式没有"内置模型未导入"这回事：这里缺的是地址/模型名（两条来源的提示必须各说各的）
   if (activeTranslateSource() === 'api') {
@@ -3064,7 +3167,10 @@ onMessageFromHost((msg) => {
       } else if (seq > maxSeqSeen) {
         maxSeqSeen = seq;
       }
-      transcriptEntries.push({ text: String(msg.text ?? ''), ts: Number(msg.ts) || 0, seq });
+      const doneEntry: TranscriptEntry = { text: String(msg.text ?? ''), ts: Number(msg.ts) || 0, seq };
+      transcriptEntries.push(doneEntry);
+      // 台账 P2：装载完成前到达的句子留一份，供 loadTranscript 合并（见那里的注释）
+      if (!transcriptLoaded) pendingTranscript.push(doneEntry);
       // 内存里也按同一上限裁剪：本列表原本只增不减，而 renderTranscript 每次全量重渲
       //（O(n) 字符串拼接 + innerHTML），几小时的长会话下来内存与每句渲染耗时都会线性恶化。
       // 存储侧本来就是同一上限，裁掉最老的条目与"记录里能看到的历史"一致。
@@ -3155,7 +3261,9 @@ function escapeHtml(s: string): string {
 
 loadPrefs().then(initRangeFills); // storage 值写回滑杆后再刷填充色
 refreshTranslateStatus(); // 独立于 prefs，直接查 IndexedDB 模型安装状态
-loadTranscript();
+// 台账 P2 同类（与 P5 同一个根因）：读历史失败（扩展上下文失效/配额异常）时不能变成
+// 未处理的 rejection；同时必须把"装载完成"标记立起来，否则 pendingTranscript 会无限增长。
+void loadTranscript().catch(() => { transcriptLoaded = true; renderTranscript(); });
 applyLang();
 // 已导入过 ASR 模型则显示「重新选择识别模型」按钮（位于音频来源上方）
 // 只有 nomodel 版且 IndexedDB 里有模型才显示：完整/lite 版包内自带，无需重新选择
@@ -3169,6 +3277,10 @@ applyLang();
 btnReselectModel.onclick = () => { openAsrModelPanel(); };
 storage.get('tmspeech_use_punct').then(r => {
   chkPunct.checked = r['tmspeech_use_punct'] !== false;
+}).catch(() => {
+  // 台账 P5：扩展上下文失效（Extension context invalidated，扩展刚被重载/更新）时
+  // chrome.storage 会 reject。这里只是"读回记住的开关"，读不到就保持 HTML 默认勾选态，
+  // 不能变成一条未处理的 rejection（用户按 issue 模板贴控制台时会误以为是故障）。
 });
 // 坑：GET_STATUS 的 locked 现由 bg 异步回源 storage 后 sendResponse（处理器 return true），
 // promise 仍会正常 resolve，但响应晚于同步分支——此处不得假设响应同步可达。
