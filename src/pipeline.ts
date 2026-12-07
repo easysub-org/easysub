@@ -18,7 +18,6 @@ function cleanText(text: string): string {
 export class Pipeline {
   private status = JobStatus.Stopped;
   private events: PipelineEvents;
-  private cancelled = false;
   private stream: any = null;
   private lastText = '';
 
@@ -33,12 +32,14 @@ export class Pipeline {
 
     const r = (window as any).__recognizer;
     if (!r || !(window as any).__wasmReady) {
-      this.events.onError(new Error('WASM 识别器未就绪'));
-      return;
+      // 坑（OF6）：这里**只抛出**、不再先 onError —— 两处都报会让用户看到两条重复错误；
+      // 统一由调用方上报（asr-engine.init 的 `await pipeline.start()` 在 try 内 → catch →
+      // ERROR 通道 → 宿主 cleanupAll/stopSession 收敛）。而"只 onError 不抛"更糟：调用方
+      // 会当启动成功，继续下发 REQUEST_STREAM / 接线采集，直到 ERROR 传到宿主才收场。
+      throw new Error('WASM 识别器未就绪');
     }
 
     this.status = JobStatus.Running;
-    this.cancelled = false;
     // 坑：createStream 在 WASM 内存紧张/句柄创建失败时可能抛异常或返回无效句柄。
     // 若不加保护：status 已置 Running 但 stream 为 null——start() 因开头幂等短路
     // 永远无法重启，feedAudio 因守卫静默丢弃全部音频，形成无法自恢复的"假 Running"。
@@ -62,10 +63,13 @@ export class Pipeline {
   }
 
   stop() {
-    this.cancelled = true;
     this.status = JobStatus.Stopped;
-    this.stream?.free();
+    // 坑（OF1）：**先摘引用、再释放**。free() 抛错时若 stream 仍挂在字段上，下一次 stop()
+    // 会对同一句柄二次释放；而异常冒到 engine.stop() 会跳过它的 `this.pipeline = null`，
+    // hasPipeline() 继续为 true → 端口重连时 RECONNECT 把已停会话复活（幽灵会话）。
+    const s = this.stream;
     this.stream = null;
+    try { s?.free(); } catch (e) { log('识别流释放异常（忽略，继续收尾）: ' + e); }
     this.lastText = '';
     this.events.onStatusChanged(JobStatus.Stopped);
     this.events.onTextChanged('');
@@ -77,18 +81,29 @@ export class Pipeline {
     const r = (window as any).__recognizer;
     if (!r) return;
 
-    this.stream.acceptWaveform(16000, samples);
-    // 坑：isReady 可能永不返回 false（极低概率），无迭代限制，阻塞主线程。
-    // 加迭代上限兜底：宁可这一帧少解一次，也不能让主线程永久卡在这里
-    // （主线程一卡，60ms flush 定时器停摆，AudioWorklet 缓冲只进不出）。
-    let guard = 0;
-    while (r.isReady(this.stream) && guard++ < 200) {
-      r.decode(this.stream);
-    }
+    // 坑（OF7）：这一段**全是 wasm 调用**，而本函数由引擎的 AudioWorklet 回包回调直接调用
+    // （asr-engine 的 node.port.onmessage，那里没有 try）——一次 wasm 异常就会冒成未捕获错误
+    // 并丢掉本帧。这里整段兜住：本帧丢弃 + 记一条日志，异常绝不越过 pipeline 边界
+    // （与同文件对 onTextChanged / onSentenceDone 的兜底同口径）。
+    let isEndpoint = false;
+    let clean = '';
+    try {
+      this.stream.acceptWaveform(16000, samples);
+      // 坑：isReady 可能永不返回 false（极低概率），无迭代限制，阻塞主线程。
+      // 加迭代上限兜底：宁可这一帧少解一次，也不能让主线程永久卡在这里
+      // （主线程一卡，60ms flush 定时器停摆，AudioWorklet 缓冲只进不出）。
+      let guard = 0;
+      while (r.isReady(this.stream) && guard++ < 200) {
+        r.decode(this.stream);
+      }
 
-    const isEndpoint = r.isEndpoint(this.stream);
-    const result = r.getResult(this.stream).text;
-    const clean = cleanText(result);
+      isEndpoint = r.isEndpoint(this.stream);
+      const result = r.getResult(this.stream).text;
+      clean = cleanText(result);
+    } catch (e) {
+      log('音频帧处理异常（本帧丢弃）: ' + e);
+      return;
+    }
 
     if (clean && clean !== this.lastText) {
       this.lastText = clean;

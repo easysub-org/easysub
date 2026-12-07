@@ -522,8 +522,10 @@ export class AsrEngine {
     this.stopAudio();
     this.destroyTranslateWorker();
     this.translateEnabled = false;
-    this.pipeline?.stop();
-    this.pipeline = null;
+    // 坑（OF1）：stop() 里的 free() 抛错时不能连"清引用"一起跳过 —— 否则 hasPipeline()
+    // 仍为 true，offscreen 端口重连时会把已停会话当运行中复活（幽灵会话）。
+    // 本次只改 stop() 这一处；init() 里的同型语句不在范围内。
+    try { this.pipeline?.stop(); } finally { this.pipeline = null; }
     // 坑：停止同样要作废在途的标点延迟回调，否则迟到的标点结果会把已清空的
     // 字幕重新写回缓存并推给显示端，表现为"点了停止字幕又复活"。
     this.punctPending = false;

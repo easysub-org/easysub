@@ -65,7 +65,15 @@ function setupPort() {
       // 无条件重连：运行中 SW 被回收断开时，重连 + RECONNECT 让 background 自愈会话状态；
       // 停止时 background 会立刻销毁本文档，这段代码大概率没机会执行——即便在销毁完成前
       // 抢跑重连一次，也只是空连一秒后随文档一起消亡，无副作用。
-      setupPort();
+      // 坑（OF3）：扩展被重载/卸载后上下文失效时，chrome.runtime.connect 会**同步抛**
+      // （"Extension context invalidated"）。这里不兜住就是未捕获异常，而且 RECONNECT
+      // 也发不出去。此时文档本就要随重载一起销毁，记一行日志后放弃即可。
+      try {
+        setupPort();
+      } catch (e: any) {
+        console.log('[TM Offscreen] 重连失败（扩展上下文失效？）', e?.name || e);
+        return;
+      }
       if (wasRunning) {
         const info = engine.getReconnectInfo();
         try {
@@ -108,6 +116,16 @@ function setupPort() {
             // 漏掉 translationApi 就等于永远告诉引擎"用内置模型"——测试翻译也会因此报
             // "未检测到翻译模型"。新增配置项时务必同步这里（Web 宿主侧是整包透传，不受影响）。
             translationApi: msg.translationApi,
+          });
+          // 坑（OF2）：initDone 必须**无条件**挂一次 catch —— asr-engine.init() 的同步前段
+          // （stopAudio / pipeline.stop / sendTranslateConfig / resetTranslationState）在它
+          // 自己的 try 之外，那里抛错就是 rejected Promise。以前只有 helper 分支接了 catch，
+          // 其余音源会变成未处理 rejection，而且**没有任何 ERROR 上报** → background 不收敛，
+          // 面板停在"识别中"、永远没字幕也没有原因。这里统一上报一次让宿主收敛；
+          // helper 分支只保留它自己的 then（其 catch 只兜 then 回调内部的异常，不会重复上报）。
+          void initDone.catch((e: any) => {
+            engine.log('INIT 失败: ' + ((e as any)?.stack || e));
+            toPanel({ type: 'ERROR', message: 'Pipeline启动失败: ' + (e?.message || e) });
           });
           // 桌面助手：PCM 由本机助手进程采集，经 WS 直接喂进引擎。
           // 与 mic 的区别：不需要可见页（没有授权框）、不需要 bg 逐块转发（WS 就在本进程里）。
@@ -224,9 +242,11 @@ function stopHelperSource() {
 function startHelperSource(portRaw: any, tokenRaw: any, langRaw?: any) {
   stopHelperSource();
   helperLang = typeof langRaw === 'string' && langRaw ? langRaw : helperLang;
-  const port = Number(portRaw);
+  // 坑（OF4）：局部变量**不能**叫 port —— 它会遮蔽模块级的 `port`（与 background 的长连接），
+  // 两者类型/语义完全不同；后人在这段里写 port.postMessage(...) 会直接 TypeError。
+  const helperPort = Number(portRaw);
   const token = String(tokenRaw || '');
-  if (!port || !token) {
+  if (!helperPort || !token) {
     // 缺令牌 = 没配对（可能压根没启动助手，也可能助手开着但没配过）。
     // 这些全是常态：当静音音源处理，不发 ERROR（那会把整场会话拆掉）。文案要与"只在没有令牌
     // 时发送"这一事实一致——别说"没在运行"（用户明明开着助手窗口），也别提"暂停"（那由
@@ -235,7 +255,7 @@ function startHelperSource(portRaw: any, tokenRaw: any, langRaw?: any) {
     return;
   }
   helperSource = new HelperSource({
-    port,
+    port: helperPort,
     token,
     // PCM 与其它音源走**同一条**注入通道（feedMicChunk → recordLevel → LEVEL），
     // 所以这里不需要任何 helper 专属的电平/波形处理——引擎自己会算。
