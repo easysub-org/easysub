@@ -751,3 +751,71 @@ test('A9：改配置后首条错误日志不再被 30 秒节流吞掉', (t) => {
   failOnce();
   assert.equal(errLines(), 2, '配置变了之后的首条错误必须重新打印');
 });
+
+// ================= A11/A12：放弃判据的两个自洽性问题 =================
+// 共用：模拟"worker 一直失败"，跳过退避窗口（本组用例只验证放弃判据/恢复，不验证退避节奏）。
+function failSeqOnce(engine, seq, kind = 'final') {
+  const failOnce = () => {
+    engine.translateNextAttemptAt = 0;
+    if (engine.streamThrottleTimer) { clearTimeout(engine.streamThrottleTimer); engine.streamThrottleTimer = null; }
+    if (!engine.inFlight) engine.pumpTranslate();
+    assert.ok(engine.inFlight, `任务 seq=${seq} 应已提交`);
+    engine.handleWorkerMessage({
+      type: 'TRANSLATION', seq, gen: engine.transGen, kind, ok: false, error: 'boom',
+    });
+  };
+  return failOnce;
+}
+
+// A11 的背景：A7 把放弃判据改成"自首次失败起 60s"，但 dropStaleBest 又按句龄清理失败时钟
+// （minAlive = sentenceSeq - BACKLOG_MAX - 2）。语速快时（句间隔 < 6s）时钟在 60s 到点前就被删，
+// 每次失败都从 now 重新计时 → 判据退化成"12 次上限"，超时型失败下一条病句能占着在途槽很久。
+test('A11：快语速下失败时钟不被句龄清理，60s 时间窗仍然生效', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.sentenceSeq = 20;   // 快语速：seq=1 已经落后当前句 19 句
+  engine.transQueue.push({ kind: 'final', seq: 1, text: 'hello', at: Date.now() });
+  const failOnce = failSeqOnce(engine, 1);
+
+  const firstFailAt = Date.now();
+  failOnce();
+  assert.equal(engine.translateFailSinceBySeq.get(1), firstFailAt,
+    '失败时钟必须保留：按句龄清理会让 60s 时间窗失效（判据退化成次数上限）');
+
+  for (let i = 0; i < 5; i++) { t.mock.timers.tick(10000); failOnce(); }   // 约到 50s
+  assert.equal(engine.translateFailSinceBySeq.get(1), firstFailAt, '多轮失败后首次失败时间不能被重置');
+  assert.equal(engine.gaveUpFinalBySeq.has(1), false, '还没到 60s 窗口，不该放弃');
+
+  t.mock.timers.tick(15000);   // 超过窗口
+  failOnce();
+  assert.equal(engine.gaveUpFinalBySeq.has(1), true, '60s 到点必须放弃（否则病句会长期占用在途槽）');
+});
+
+// A12 的背景：放弃发生在"首次失败 60s 后"，快语速下该句早被 lastFinalTexts（只留最近约 10 句）
+// 淘汰 → recoverGaveUp 拿不到原文会静默跳过，而放弃提示承诺"测试通过会自动补译该句"。
+test('A12：被放弃的句子即使已被 lastFinalTexts 淘汰，恢复时仍能补投', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { engine, sent } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.sentenceSeq = 30;                       // 快语速：这句早已被淘汰
+  engine.transQueue.push({ kind: 'final', seq: 1, text: 'hello', at: Date.now() });
+  const failOnce = failSeqOnce(engine, 1);
+
+  failOnce();                                    // 第 1 次失败：只登记时钟
+  t.mock.timers.tick(61000);
+  failOnce();                                    // 超过 60s 窗口 → 放弃
+  assert.equal(engine.gaveUpFinalBySeq.has(1), true);
+  assert.equal(engine.gaveUpTextBySeq.get(1), 'hello', '放弃时必须留存原文（A12）');
+  assert.equal(engine.lastFinalTexts.has(1), false, '前提：这句确实不在 lastFinalTexts 里');
+
+  const before = sent.filter((m) => m.type === 'TRANSLATE').length;
+  engine.setTranslateApiSettings({
+    source: 'api', base: DEFAULT_API_BASE, model: 'qwen2.5:7b',
+    key: '', headersText: '', bodyText: '', reasoning: '',
+  });
+  const posted = sent.filter((m) => m.type === 'TRANSLATE');
+  assert.equal(posted.length, before + 1, '应当靠留存的原文把该句补投回来');
+  assert.equal(posted[posted.length - 1].seq, 1);
+  assert.equal(engine.gaveUpTextBySeq.has(1), false, '重新排队后不再留存（改由交付/再放弃决定）');
+});

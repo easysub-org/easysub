@@ -78,6 +78,8 @@ export interface EngineOptions {
 export interface InitOptions {
   source: EngineSource;
   tabId?: number | null;
+  /** 已有的 capture streamId（宿主在 STREAM_READY 后补发；多数情况下不带）。 */
+  streamId?: string | null;
   lang?: string;
   usePunct?: boolean;
   endpointRule1?: number;
@@ -178,10 +180,19 @@ export class AsrEngine {
    * → 一次几秒的瞬时故障就把该句定稿**永久判死**（此后 requeue 与 translateBacklog 都直接
    * return，整场再没有补译路径）。现在改成"同一句从首次失败起超过 TRANSLATE_GIVE_UP_MS 才放弃"，
    * 次数只作为"极短间隔反复失败"的死循环兜底（远高于旧值 4）。
-   * 清理由交付成功 / 放弃 / 会话复位 / 超出窗口的老句负责（见 onTranslationResult、
-   *  requeueTranslateJob、resetTranslationState、dropStaleBest）。
+   * 清理由交付成功 / 放弃 / 会话复位负责（见 onTranslationResult、requeueTranslateJob、
+   *  resetTranslationState）。**不能按句龄清理**：快语速下句龄增长远快于 60s 窗口，删掉时钟
+   * 等于每次失败都从 now 重新计时，判据会退化成次数上限（A11）。
    */
   private translateFailSinceBySeq = new Map<number, number>();
+  /**
+   * 已放弃句子的**原文**（A12）。为什么必须另存：`lastFinalTexts` 只留最近约 10 句，语速快时
+   * 被放弃的那句（首次失败 60s 后才判死）早已被挤出去 → `recoverGaveUp` 拿不到原文会静默跳过，
+   * 而放弃提示里明说了"测试通过会自动补译该句"。清理：交付成功 / 恢复重投 / 会话复位；
+   * 容量上限只保留最近若干句（Map 插入顺序即放弃顺序）。
+   */
+  private gaveUpTextBySeq = new Map<number, string>();
+  private static readonly GAVE_UP_TEXT_MAX = 16;
   /** 同一句自首次失败起允许重试的时长（毫秒）。 */
   private static readonly TRANSLATE_GIVE_UP_MS = 60000;
   /** 次数兜底：防止"失败-重投"在极短间隔内死循环（不是主要的放弃判据）。 */
@@ -291,8 +302,6 @@ export class AsrEngine {
   getReconnectInfo(): ReconnectInfo {
     return { tabId: this.reconnectTabId, streamId: this.reconnectStreamId, source: this.reconnectSource };
   }
-  isTranslateWorkerAlive(): boolean { return !!this.translateWorker; }
-
   log(msg: string) {
     console.log('[易字幕 引擎]', msg);
     this.sink.log(msg);
@@ -306,7 +315,7 @@ export class AsrEngine {
     this.reconnectTabId = msg.tabId ?? null;
     // 扩展的 background 目前不在 INIT 里带 streamId（tab 流由 STREAM_READY 后补），
     // 但保持与旧实现同构：带上就记下来，重连上报时一并还原，免得日后 bg 补发该字段时静默失效。
-    this.reconnectStreamId = (msg as any).streamId || null;
+    this.reconnectStreamId = msg.streamId || null;
     this.reconnectSource = msg.source === 'system' ? 'system'
       : msg.source === 'mic' ? 'mic'
       : msg.source === 'helper' ? 'helper'
@@ -314,9 +323,22 @@ export class AsrEngine {
     if (msg.lang) this.currentLang = msg.lang;
     this.usePunct = msg.usePunct !== false;
 
+    // 坑（A13）：必须**先**清跨会话的文本状态，再停旧 pipeline —— `pipeline.stop()` 会同步回调
+    // `onTextChanged('')`，而 handleTextChanged 在 usePunct 分支用 `this.lastPunctText || text`
+    // 兜底：上一场的 lastPunctText 还在时，这句空文本会把**上一场最后一句**重新广播给显示端
+    // （复用 engine 的 Web 宿主上表现为新会话开头闪一下旧字幕）。
+    this.lastText = '';
+    this.prevSentence = '';
+    this.lastPunctText = '';
+
     this.stopAudio();
     this.pipeline?.stop();
     this.pipeline = null;
+
+    // 停完之后再作废标点回调：stop() 会同步调度一条 onTextChanged('') 的标点任务，此刻递增代次
+    // 能让它（以及上一场遗留的回调）在真正执行时被丢弃 —— 新会话不会因此发出多余的空字幕。
+    this.punctPending = false;
+    this.punctEpoch++;
 
     this.translateEnabled = msg.translationEnabled === true;
     this.translateDirection = msg.translationDirection === 'zh-en' || msg.translationDirection === 'en-zh'
@@ -329,13 +351,7 @@ export class AsrEngine {
     this.sendTranslateConfig();
     this.resetTranslationState();
 
-    // 坑：跨会话残留的文本状态会让新会话开头闪出上一场的字幕；这里全部清零，
-    // 并递增标点代次使所有在途的标点延迟回调失效（回调内部会校验代次）。
-    this.lastText = '';
-    this.prevSentence = '';
-    this.lastPunctText = '';
-    this.punctPending = false;
-    this.punctEpoch++;
+    // 测量类指标同样按场清零（文本状态已在上面的 stop 之前清掉，见 A13 的注释）
     this.latEmaMs = 0;
     this.lastFlushSentAt = 0;
     this.lastLatencySentAt = 0;
@@ -355,11 +371,13 @@ export class AsrEngine {
       },
     });
 
+    // A14：preStream 必须在 try 之外声明 —— 异常出口（下面的 catch）要能释放"已经取到、
+    // 但还没接上管道"的采集流；否则失败后屏幕共享/麦克风指示灯常亮、页面还在采集。
+    let preStream: MediaStream | null = null;
     try {
       // system 模式：先弹选择器拿权限、拿到音频，再加载模型——用户不必对着
       // "已运行却没字幕"干等模型加载完才见弹窗，取消选择时也不会白加载一遍模型。
       // mic 模式音频由宿主采集后 feedMicChunk 送入，无需预拿。
-      let preStream: MediaStream | null = null;
       const needLoadModel = !(window as any).__wasmReady
         || !(window as any).__recognizer
         || (this.usePunct && !(window as any).__punctuator);
@@ -389,6 +407,13 @@ export class AsrEngine {
       }
       if (needLoadModel) this.sendStatus('loadingModel');
       await this.waitForWasm();
+      // A15：waitForWasm 可能等几十秒（216MB 模型、冷盘），期间用户可能已经 STOP 或重新 INIT。
+      // 不校验代次就去 free/重建**共享**的 `window.__recognizer`，会把新会话正在用的识别器拆掉
+      // （表现为新会话"识别中但永远没字幕"）。这里与下面 pipeline.start 前的那处校验同口径。
+      if (epoch !== this.sessionEpoch) {
+        preStream?.getTracks().forEach((t) => t.stop());
+        return;
+      }
       // 识别器配置指纹：端点阈值与热词都在 createOnlineRecognizer 时一次性烘焙进 WASM
       // 配置，运行时改不了。扩展侧靠"停止即销毁 offscreen 文档"天然拿到新配置；纯 Web 版
       // 页面常驻不销毁，若只看"有没有 recognizer"，用户第二场会话起改了阈值/热词会**永不生效**
@@ -404,7 +429,9 @@ export class AsrEngine {
         msg.endpointRule1 ?? null, msg.endpointRule2 ?? null, msg.endpointRule3 ?? null,
         Array.isArray(msg.hotwords) && msg.hotwords.length ? msg.hotwords : null,
       ]);
-      if ((window as any).__recognizer && recognizerCfgKey !== null && recognizerCfgKey !== recCfgKey) {
+      // 指纹为空（null：页面被别的实例建过、热重载后的旧识别器…）一律视为"配置不可信" →
+      // 按需要重建，别拿一个不知道用哪套阈值/热词建的识别器继续跑（A15）。
+      if ((window as any).__recognizer && recognizerCfgKey !== recCfgKey) {
         this.log('识别配置已变更，重建识别器');
         try {
           (window as any).__recognizer.free?.();
@@ -444,9 +471,11 @@ export class AsrEngine {
         }
         try {
           await this.pipeCaptureStream(preStream, 'system');
+          preStream = null;   // A14：所有权已交给管道，异常出口不要再停这条流
         } catch (e: any) {
           this.log('系统音频接入管道失败: ' + (e?.message || e));
-          preStream.getTracks().forEach((t) => t.stop());
+          // ?.：preStream 在成功分支会被置空（所有权移交），这里的窄化 TS 拿不到；语义不变
+          preStream?.getTracks().forEach((t) => t.stop());
           this.sink.toPanel({ type: 'ERROR', message: `系统音频接入失败: ${e?.message || e}` });
           this.sink.requestStop();
         }
@@ -456,6 +485,9 @@ export class AsrEngine {
       // 坑：模型缺失（MODEL_MISSING）是**预期内的用户态**，不是故障——面板本应先弹引导
       // 拦下，但测试翻译等路径会绕过那道门卫。这里必须换成可读文案，否则用户看到的是
       // 「Pipeline启动失败: MODEL_MISSING」这种内部标记（既不像错误也不给下一步）。
+      // A14：失败出口统一释放采集流（成功路径已把 preStream 置空，pipeCaptureStream 的
+      // 自身失败分支也已停过一次 —— stop() 幂等，重复调用无害）。
+      try { preStream?.getTracks().forEach((t) => t.stop()); } catch { /* 流已结束 */ }
       const raw = e?.message || String(e);
       const desc = raw === ERR_MODEL_MISSING
         ? tSync(this.currentLang, 'asrModelMissingRuntime')
@@ -596,10 +628,6 @@ export class AsrEngine {
     for (const k of this.bestBySeq.keys()) {
       if (k < minAlive) this.bestBySeq.delete(k);
     }
-    // A7：失败时钟同样只保留"还可能有补译机会"的句号，否则一场长会话会一直累积。
-    for (const k of this.translateFailSinceBySeq.keys()) {
-      if (k < minAlive) this.translateFailSinceBySeq.delete(k);
-    }
   }
 
   private createTranslateWorker() {
@@ -679,6 +707,7 @@ export class AsrEngine {
       this.translateBackoffMs = 500;
       this.translateNextAttemptAt = 0;
       this.translateFailSinceBySeq.delete(job.seq);   // A7：这句已经有了译文，失败时钟作废
+      this.gaveUpTextBySeq.delete(job.seq);           // A12：已经交付，留存的原文也不再需要
       if (job.kind !== 'stream' || prev == null) this.bestBySeq.set(job.seq, m.text);
       const text = m.text;
       if (job.kind === 'stream') {
@@ -964,6 +993,7 @@ export class AsrEngine {
       if (kind === 'final') {
         this.gaveUpFinalBySeq.add(seq);
         this.translateFailSinceBySeq.delete(seq);
+        this.rememberGaveUpText(seq, text);   // A12：留存原文，配置修好后靠它补投
         this.log(`[译] seq=${seq} 失败 ${nextAttempts} 次 / 约 ${Math.round((now - firstFailAt) / 1000)} 秒，放弃本句翻译（避免永久占用在途槽）`);
         this.notifyTranslateGaveUp(seq);   // 可见提示：不能让用户只看到"少了一行译文"
       } else if (kind === 'backlog') {
@@ -995,6 +1025,20 @@ export class AsrEngine {
     const victim = bl[0];
     const vi = this.transQueue.indexOf(victim);
     if (vi >= 0) this.transQueue.splice(vi, 1);
+  }
+
+  /**
+   * 留存"已放弃"句子的原文（A12）。容量有上限：真正的补投窗口只有 BACKLOG_MAX 句，
+   * 再多也排不进队列，按放弃顺序淘汰最老的即可。
+   */
+  private rememberGaveUpText(seq: number, text: string) {
+    this.gaveUpTextBySeq.delete(seq);   // 重新插入 = 移到最新位置
+    this.gaveUpTextBySeq.set(seq, text);
+    while (this.gaveUpTextBySeq.size > AsrEngine.GAVE_UP_TEXT_MAX) {
+      const oldest = this.gaveUpTextBySeq.keys().next().value as number | undefined;
+      if (oldest === undefined) break;
+      this.gaveUpTextBySeq.delete(oldest);
+    }
   }
 
   /** 记录并返回该句**首次失败**的时间（A7）。只在 final/backlog 失败时调用。 */
@@ -1044,12 +1088,15 @@ export class AsrEngine {
     let recovered = 0;
     for (const seq of seqs) {
       this.translateFailSinceBySeq.delete(seq);   // 配置已变：给该句一个全新的重试窗口
-      if (this.finalDoneBySeq.has(seq)) continue;
-      const text = this.lastFinalTexts.get(seq);
+      // A12：优先用"放弃时留存"的原文 —— lastFinalTexts 只留最近约 10 句，语速快时
+      // 被放弃的那句早已被挤掉（放弃发生在首次失败 60s 后），只查它会静默跳过。
+      const text = this.gaveUpTextBySeq.get(seq) ?? this.lastFinalTexts.get(seq);
       if (!text) continue;
+      if (this.finalDoneBySeq.has(seq)) continue;
       if (this.inFlight?.seq === seq) continue;
       if (this.transQueue.some((j) => j.seq === seq)) continue;
       if (recovered >= AsrEngine.BACKLOG_MAX) continue;
+      this.gaveUpTextBySeq.delete(seq);   // 已重新排队：改由交付/再次放弃来决定它的去向
       this.transQueue.push({ kind: 'backlog', seq, text: normalizeForTranslate(text), at: Date.now() });
       recovered += 1;
     }
@@ -1084,6 +1131,7 @@ export class AsrEngine {
     this.finalDoneBySeq.clear();
     this.gaveUpFinalBySeq.clear();
     this.translateFailSinceBySeq.clear();
+    this.gaveUpTextBySeq.clear();
     this.lastFinalTexts.clear();
     if (resetSentenceSeq) this.sentenceSeq = 1;
     this.transGen++;
