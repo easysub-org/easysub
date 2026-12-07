@@ -350,13 +350,14 @@ const { AsrEngine, TRANSLATE_WATCHDOG_MS, displayCase, normalizeForTranslate, se
 function makeEngine() {
   const sent = [];
   const logs = [];
+  const panel = [];
   const engine = new AsrEngine({
     resolveUrl: (p) => p,
-    sink: { log: (m) => logs.push(m), toDisplay() {}, toPanel() {}, requestStop() {} },
+    sink: { log: (m) => logs.push(m), toDisplay() {}, toPanel: (m) => panel.push(m), requestStop() {} },
   });
   engine.translateWorker = { postMessage: (m) => sent.push(m) };
   engine.translateEnabled = true;
-  return { engine, sent, logs };
+  return { engine, sent, logs, panel };
 }
 
 // 用例结束必须收掉引擎自己的定时器（75 秒看门狗 / 退避补泵），否则 node --test 会挂住。
@@ -631,4 +632,122 @@ test('T5 A1/A2 接线：截断必抛错；同 modelId 复用 in-flight 加载 Pr
   const reset = src.indexOf("if (msg.type === 'RESET_MODEL_CACHE')");
   assert.ok(reset >= 0);
   assert.match(src.slice(reset, reset + 900), /loading\.clear\(\)/);
+});
+
+// ================= A7/A8：放弃判据与"配置修好后恢复" =================
+// A7 的背景：旧判据是**次数**（MAX_TRANSLATE_ATTEMPTS=4）。快失败（模型还在起、连接被拒、4xx）
+// 每轮只要几毫秒，500+1000+2000ms ≈ 3.5 秒就把预算用光 → 该句定稿被永久判死，而 backlog 对
+// 已放弃的 seq 直接 return，整场再没有补译路径。现在判据是"自首次失败起约 60s"（次数只兜底）。
+test('A7：放弃判据按时间（约 60s）而非 4 次快失败，且放弃时给面板一条可见提示', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { engine, panel } = makeEngine();
+  t.after(() => stopEngine(engine));
+  const GIVE_UP_MS = AsrEngine.TRANSLATE_GIVE_UP_MS;   // private static 在运行时仍可读
+  assert.ok(GIVE_UP_MS >= 30000, `放弃窗口应至少 30s（实际 ${GIVE_UP_MS}），否则几秒的瞬时故障就判死`);
+
+  // 跳过退避窗口（本用例只验证"放弃判据"，不验证退避节奏）
+  const failOnce = () => {
+    engine.translateNextAttemptAt = 0;
+    if (engine.streamThrottleTimer) { clearTimeout(engine.streamThrottleTimer); engine.streamThrottleTimer = null; }
+    engine.pumpTranslate();
+    assert.ok(engine.inFlight, '任务应已提交给 worker');
+    engine.handleWorkerMessage({
+      type: 'TRANSLATION', seq: 1, gen: engine.transGen, kind: 'final', ok: false, error: 'boom',
+    });
+  };
+
+  engine.transQueue.push({ kind: 'final', seq: 1, text: 'hello', at: Date.now() });
+  failOnce();
+  assert.equal(engine.gaveUpFinalBySeq.has(1), false);
+  for (let i = 2; i <= 5; i++) {
+    t.mock.timers.tick(1000);   // 每秒一次快失败
+    failOnce();
+    assert.equal(engine.gaveUpFinalBySeq.has(1), false,
+      `第 ${i} 次失败（约 ${i} 秒）还不该放弃 —— 旧实现第 4 次（≈3.5 秒）就永久判死了`);
+  }
+
+  // 超过时间窗口后再失败一次：这时才允许放弃
+  t.mock.timers.tick(GIVE_UP_MS + 1000);
+  failOnce();
+  assert.equal(engine.gaveUpFinalBySeq.has(1), true, '超过窗口才放弃');
+  assert.equal(engine.translateFailSinceBySeq.has(1), false, '放弃后清掉失败时钟');
+  assert.equal(engine.transQueue.length, 0, '放弃的句子不再排队');
+
+  // 可见提示：必须是 LOG（ERROR 在扩展/Web 都会把整场会话停掉），且带 seq
+  const notice = panel.find((m) => m.code === 'translateGaveUp');
+  assert.ok(notice, '放弃时必须给面板一条可见提示（不能只写引擎日志）');
+  assert.equal(notice.type, 'LOG', '不能用 ERROR：宿主会把会话收敛成停止');
+  assert.equal(notice.seq, 1);
+  assert.ok(panel.every((m) => m.type !== 'ERROR'), '整条路径都不该发 ERROR');
+});
+
+test('A8：修复配置后，已放弃的句子会被真正补投（不再永久缺一行）', (t) => {
+  const { engine, sent } = makeEngine();
+  t.after(() => stopEngine(engine));
+  // 模拟：seq=2 已被放弃，但定稿原文还留在 lastFinalTexts 里（约 10 句环形）
+  engine.gaveUpFinalBySeq.add(2);
+  engine.lastFinalTexts.set(2, '原句');
+  engine.translateFailSinceBySeq.set(2, Date.now() - 120000);   // 旧的失败时钟（已超窗口）
+
+  engine.setTranslateApiSettings({
+    source: 'api', base: DEFAULT_API_BASE, model: 'qwen2.5:7b',
+    key: '', headersText: '', bodyText: '', reasoning: '',
+  });
+
+  assert.equal(engine.gaveUpFinalBySeq.has(2), false, '配置换了就不再是"已放弃"');
+  assert.equal(engine.translateFailSinceBySeq.has(2), false, '必须给该句一个全新的重试窗口');
+  const posted = sent.filter((m) => m.type === 'TRANSLATE');
+  assert.equal(posted.length, 1, '应当把该句以 backlog 重新入队并立刻泵出去');
+  assert.equal(posted[0].seq, 2);
+  assert.equal(posted[0].kind, 'final', 'backlog 仍走 worker 的定稿通道（协议不变）');
+});
+
+test('A8：已交付过定稿 / 已在队列里的句子不会被重复补投', (t) => {
+  const { engine, sent } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.gaveUpFinalBySeq.add(3).add(4);
+  engine.lastFinalTexts.set(3, '已经交付过的句子');
+  engine.lastFinalTexts.set(4, '已经在队列里的句子');
+  engine.finalDoneBySeq.add(3);
+  engine.transQueue.push({ kind: 'final', seq: 4, text: '已经在队列里的句子', at: Date.now() });
+
+  engine.notifyTranslationModelImported();
+
+  assert.equal(engine.gaveUpFinalBySeq.size, 0, '放弃集合仍要清掉（模型换了）');
+  // 队列里的 final#4 可能已被 pump 取进 inFlight：两处加起来只能有一份
+  const places = (engine.inFlight?.seq === 4 ? 1 : 0) + engine.transQueue.filter((j) => j.seq === 4).length;
+  assert.equal(places, 1, '同一句不能同时占两条通道');
+  const posted = sent.filter((m) => m.type === 'TRANSLATE');
+  assert.equal(posted.filter((m) => m.seq === 3).length, 0, '已交付过定稿的句子不能再翻一遍');
+  assert.equal(posted.filter((m) => m.seq === 4).length, 1, '已在队列里的句子只会被泵出一次');
+});
+
+test('A9：改配置后首条错误日志不再被 30 秒节流吞掉', (t) => {
+  const { engine, logs } = makeEngine();
+  t.after(() => stopEngine(engine));
+  // 失败路径被 30 秒节流（既有行为：防刷屏）—— 但"配置变了"之后必须重新可打印，
+  // 否则用户刚改好配置、正在排查时，最需要的那条错误恰好被吞掉。
+  const failOnce = () => {
+    engine.translateNextAttemptAt = 0;
+    if (engine.streamThrottleTimer) { clearTimeout(engine.streamThrottleTimer); engine.streamThrottleTimer = null; }
+    if (!engine.inFlight) engine.pumpTranslate();
+    assert.ok(engine.inFlight, '任务应已提交');
+    engine.handleWorkerMessage({
+      type: 'TRANSLATION', seq: 1, gen: engine.transGen, kind: 'final', ok: false, error: 'boom',
+    });
+  };
+  const errLines = () => logs.filter((l) => l.includes('翻译出错')).length;
+
+  engine.transQueue.push({ kind: 'final', seq: 1, text: 'hello', at: Date.now() });
+  failOnce();
+  assert.equal(errLines(), 1, '首条错误要打印');
+  failOnce();
+  assert.equal(errLines(), 1, '30 秒内的重复失败仍被节流（既有行为不能被改坏）');
+
+  engine.setTranslateApiSettings({
+    source: 'api', base: DEFAULT_API_BASE, model: 'qwen2.5:7b',
+    key: '', headersText: '', bodyText: '', reasoning: '',
+  });
+  failOnce();
+  assert.equal(errLines(), 2, '配置变了之后的首条错误必须重新打印');
 });

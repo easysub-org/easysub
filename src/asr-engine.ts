@@ -152,10 +152,9 @@ export class AsrEngine {
   private translateApiCfg: TranslateApiSettings | null = null;
   /** 翻译在途看门狗（见 armTranslateWatchdog 的说明）。 */
   private translateWatchdog: any = null;
-  /** 上次翻译**出错**的时间：失败只告警、不关门（30 秒节流），见 onTranslationResult。 */
+  /** 上次翻译**出错**的时间：失败只告警、不关门（30 秒节流），见 onTranslationResult。
+   *  A9：配置变好时必须清零（resetTranslateBackoff），否则首条错误日志会被 30 秒节流吞掉。 */
   private lastTranslateErrorAt = 0;
-  /** 上次提交「跟句」任务的时间（仅诊断用）。 */
-  private lastStreamSubmitAt = 0;
   /** 退避/补泵共用的定时器。 */
   private streamThrottleTimer: any = null;
   /**
@@ -173,7 +172,20 @@ export class AsrEngine {
   private finalDoneBySeq = new Set<number>();
   /** 已耗尽重试次数的句号：不再自动重投，避免确定性失败永久占用在途槽。 */
   private gaveUpFinalBySeq = new Set<number>();
-  private static readonly MAX_TRANSLATE_ATTEMPTS = 4;
+  /**
+   * 每个句号**首次失败**的时间（A7）。为什么按时间而不是按次数放弃：快失败（模型还在起、
+   * 连接被拒、4xx、网关抖动）每轮只花几毫秒，旧的"4 次"预算约 500+1000+2000ms ≈ 3.5 秒就耗光
+   * → 一次几秒的瞬时故障就把该句定稿**永久判死**（此后 requeue 与 translateBacklog 都直接
+   * return，整场再没有补译路径）。现在改成"同一句从首次失败起超过 TRANSLATE_GIVE_UP_MS 才放弃"，
+   * 次数只作为"极短间隔反复失败"的死循环兜底（远高于旧值 4）。
+   * 清理由交付成功 / 放弃 / 会话复位 / 超出窗口的老句负责（见 onTranslationResult、
+   *  requeueTranslateJob、resetTranslationState、dropStaleBest）。
+   */
+  private translateFailSinceBySeq = new Map<number, number>();
+  /** 同一句自首次失败起允许重试的时长（毫秒）。 */
+  private static readonly TRANSLATE_GIVE_UP_MS = 60000;
+  /** 次数兜底：防止"失败-重投"在极短间隔内死循环（不是主要的放弃判据）。 */
+  private static readonly MAX_TRANSLATE_ATTEMPTS = 12;
   private translateWarned = false;
   /** 「被护栏忽略的请求字段」只提示一次，避免每句翻译都刷日志。 */
   private translateIgnoredWarned = false;
@@ -584,6 +596,10 @@ export class AsrEngine {
     for (const k of this.bestBySeq.keys()) {
       if (k < minAlive) this.bestBySeq.delete(k);
     }
+    // A7：失败时钟同样只保留"还可能有补译机会"的句号，否则一场长会话会一直累积。
+    for (const k of this.translateFailSinceBySeq.keys()) {
+      if (k < minAlive) this.translateFailSinceBySeq.delete(k);
+    }
   }
 
   private createTranslateWorker() {
@@ -662,6 +678,7 @@ export class AsrEngine {
       // 成功一次就把退避复位（用户要求：成功回到 500ms）
       this.translateBackoffMs = 500;
       this.translateNextAttemptAt = 0;
+      this.translateFailSinceBySeq.delete(job.seq);   // A7：这句已经有了译文，失败时钟作废
       if (job.kind !== 'stream' || prev == null) this.bestBySeq.set(job.seq, m.text);
       const text = m.text;
       if (job.kind === 'stream') {
@@ -762,7 +779,6 @@ export class AsrEngine {
       origin: job.kind,
     };
     this.armTranslateWatchdog(job.seq);
-    if (this.inFlight.kind === 'stream') this.lastStreamSubmitAt = Date.now();
     // 坑（盲审 minor）：这里以前每次提交都打一行（含原文前 24 字）→ 跟句模式下每秒数条，
     // 500 条环形缓冲约 50 秒就被冲空，用户点开日志窗想查的"翻译出错"早被挤没了；原文进
     // storage.session 还扩大了隐私面。交付那一条保留，提交不再打。
@@ -795,6 +811,8 @@ export class AsrEngine {
     this.translateApiCfg = cfg;
     // 用户刚改完配置：解开退避窗口并立刻泵一次（A3）。否则新配置要等到 30 秒窗口过期才生效。
     this.resetTranslateBackoff();
+    // A8：配置换了，之前"已放弃"的句子必须重新有机会 —— 否则改好配置也补不回那几行。
+    this.recoverGaveUp();
     this.sendTranslateConfig();
     this.pumpTranslate();
   }
@@ -918,6 +936,7 @@ export class AsrEngine {
     // 再白等最多 30 秒（A3）。失败不动退避（失败仍在持续，保持既有节流）。
     if (r.ok) {
       this.resetTranslateBackoff();
+      this.recoverGaveUp();   // A8：测试通过说明配置现在能用 → 把已放弃的句子补回来
       this.pumpTranslate();
     }
   }
@@ -932,19 +951,27 @@ export class AsrEngine {
   private requeueTranslateJob(kind: 'final' | 'stream' | 'backlog', seq: number, text: string, attempts = 0) {
     if (!text) return;
     const nextAttempts = attempts + 1;
-    if (nextAttempts >= AsrEngine.MAX_TRANSLATE_ATTEMPTS) {
+    if (kind === 'stream') {
+      // 流式中间态不走"放弃"判据：它每次都会重投 streamSlot，且失败多由模型抖动引起；
+      // 也不能让它写 translateFailSinceBySeq，否则会把同句定稿的重试窗口提前用掉。
+      if (seq === this.sentenceSeq) this.streamSlot = { text, seq, attempts: nextAttempts };
+      return;
+    }
+    // A7：放弃判据 = 时间窗口（主）+ 次数兜底。首次失败时间在这里登记，交付/放弃/复位时清理。
+    const now = Date.now();
+    const firstFailAt = this.touchTranslateFail(seq, now);
+    if (this.shouldGiveUpTranslate(seq, nextAttempts, now)) {
       if (kind === 'final') {
         this.gaveUpFinalBySeq.add(seq);
-        this.log(`[译] seq=${seq} 连续失败 ${nextAttempts} 次，放弃本句翻译（避免永久占用在途槽）`);
+        this.translateFailSinceBySeq.delete(seq);
+        this.log(`[译] seq=${seq} 失败 ${nextAttempts} 次 / 约 ${Math.round((now - firstFailAt) / 1000)} 秒，放弃本句翻译（避免永久占用在途槽）`);
+        this.notifyTranslateGaveUp(seq);   // 可见提示：不能让用户只看到"少了一行译文"
       } else if (kind === 'backlog') {
         // 补译失败到上限就安静丢弃：它只是兜底，不能把该句标进 gaveUpFinalBySeq
         // （那是"定稿已放弃"的判据，会连累之后真正的定稿尝试）。
+        this.translateFailSinceBySeq.delete(seq);
         this.log(`[译] seq=${seq} 补译连续失败 ${nextAttempts} 次，丢弃本次补译`);
       }
-      return;
-    }
-    if (kind === 'stream') {
-      if (seq === this.sentenceSeq) this.streamSlot = { text, seq, attempts: nextAttempts };
       return;
     }
     if (kind === 'backlog') {
@@ -970,6 +997,66 @@ export class AsrEngine {
     if (vi >= 0) this.transQueue.splice(vi, 1);
   }
 
+  /** 记录并返回该句**首次失败**的时间（A7）。只在 final/backlog 失败时调用。 */
+  private touchTranslateFail(seq: number, now: number): number {
+    const seen = this.translateFailSinceBySeq.get(seq);
+    if (seen !== undefined) return seen;
+    this.translateFailSinceBySeq.set(seq, now);
+    return now;
+  }
+
+  /** 该句是否该放弃：时间窗口（主判据）或次数兜底（防极短间隔死循环）。 */
+  private shouldGiveUpTranslate(seq: number, nextAttempts: number, now: number): boolean {
+    if (nextAttempts >= AsrEngine.MAX_TRANSLATE_ATTEMPTS) return true;
+    const firstFailAt = this.translateFailSinceBySeq.get(seq) ?? now;
+    return now - firstFailAt >= AsrEngine.TRANSLATE_GIVE_UP_MS;
+  }
+
+  /**
+   * 放弃某句时给用户一条**可见**提示（A7）。为什么必须有：以前只写引擎日志，而扩展版点开始后
+   * popup 已关闭、面板日志也会被后续句子刷走 —— 用户只看到"这句话没有译文"，无从下手。
+   * 为什么用 `LOG` 而不是 `ERROR`：两个宿主的 ERROR 都会被收敛成**停止整场会话**
+   * （web/host.ts、panel.ts 的 setStatus('Stopped')），这里绝不能发那种级别。
+   * `code`/`seq` 是给面板将来做本地化/去重用的附加字段（当前面板忽略未知字段）。
+   */
+  private notifyTranslateGaveUp(seq: number) {
+    this.sink.toPanel({
+      type: 'LOG',
+      message: `第 ${seq} 句翻译失败已放弃（约 ${Math.round(AsrEngine.TRANSLATE_GIVE_UP_MS / 1000)} 秒内一直不可用）：`
+        + '请检查翻译模型 / API 配置后点「测试翻译」；测试通过会自动补译该句。',
+      code: 'translateGaveUp',
+      seq,
+    });
+  }
+
+  /**
+   * 恢复"已放弃"的句子（A8）。为什么需要：一旦某句进了 `gaveUpFinalBySeq`，`requeueTranslateJob`
+   * 与 `translateBacklog` 都会对它直接 return —— 用户把配置修好（换地址/模型、测试通过、
+   * 重新导入模型）之后，那句译文仍然永远回不来（整场缺一行、导出也缺）。
+   * 做法：清空放弃集合，把 `lastFinalTexts` 里**还没交付过定稿**的最近几句以 backlog 重投
+   * （受 BACKLOG_MAX 钳制），并让它们重新获得完整的重试时间窗；最后立刻泵一次。
+   * 在途/已在队列里的 seq 跳过，避免同一句同时占两条通道。
+   */
+  private recoverGaveUp() {
+    if (!this.gaveUpFinalBySeq.size) return;
+    const seqs = Array.from(this.gaveUpFinalBySeq).sort((a, b) => a - b);
+    this.gaveUpFinalBySeq.clear();
+    let recovered = 0;
+    for (const seq of seqs) {
+      this.translateFailSinceBySeq.delete(seq);   // 配置已变：给该句一个全新的重试窗口
+      if (this.finalDoneBySeq.has(seq)) continue;
+      const text = this.lastFinalTexts.get(seq);
+      if (!text) continue;
+      if (this.inFlight?.seq === seq) continue;
+      if (this.transQueue.some((j) => j.seq === seq)) continue;
+      if (recovered >= AsrEngine.BACKLOG_MAX) continue;
+      this.transQueue.push({ kind: 'backlog', seq, text: normalizeForTranslate(text), at: Date.now() });
+      recovered += 1;
+    }
+    this.clampBacklog();
+    if (recovered) this.pumpTranslate();
+  }
+
   /**
    * 复位失败退避（A3）。为什么需要：退避会一路翻倍到 30 秒，而只有"成功一次"和
    * `resetTranslationState()` 会复位 —— 用户**改好配置**（换来源/地址/模型、重新导入模型、
@@ -979,6 +1066,9 @@ export class AsrEngine {
   private resetTranslateBackoff() {
     this.translateBackoffMs = 500;
     this.translateNextAttemptAt = 0;
+    // A9：不清零的话，"配置刚修好"之后的第一条错误日志会被 30 秒节流吞掉 —— 用户刚好在
+    // 排查阶段，最需要的正是这条日志。
+    this.lastTranslateErrorAt = 0;
     // 把挂在旧时间点上的补泵定时器也清掉，否则它仍会按旧窗口把一次泵推迟
     if (this.streamThrottleTimer) {
       clearTimeout(this.streamThrottleTimer);
@@ -993,6 +1083,7 @@ export class AsrEngine {
     this.bestBySeq.clear();
     this.finalDoneBySeq.clear();
     this.gaveUpFinalBySeq.clear();
+    this.translateFailSinceBySeq.clear();
     this.lastFinalTexts.clear();
     if (resetSentenceSeq) this.sentenceSeq = 1;
     this.transGen++;
@@ -1025,9 +1116,10 @@ export class AsrEngine {
   // 用户会以为"开了没反应"。这里补上：开关打开且尚无 worker 就建一个，本场立即开始出译文。
   notifyTranslationModelImported() {
     this.translateWarned = false;
-    this.gaveUpFinalBySeq.clear();   // 模型换了/修好了：之前放弃的句子可以再试
     // 修好模型也算"配置变了"：必须解开退避窗口，否则要白等最多 30 秒（A3）。
     this.resetTranslateBackoff();
+    // A8：模型换了/修好了，之前放弃的句子要**真的补投**（清集合 + 用 lastFinalTexts 重排 backlog）。
+    this.recoverGaveUp();
     if (this.translateEnabled) this.ensureTranslateWorker();
     this.translateWorker?.postMessage({ type: 'RESET_MODEL_CACHE' });
     if (this.translateEnabled) this.pumpTranslate();
@@ -1058,6 +1150,7 @@ export class AsrEngine {
     }
     this.translateWarned = false;
     this.gaveUpFinalBySeq.clear();   // 重新打开翻译/换配置：清掉放弃集合
+    this.translateFailSinceBySeq.clear();   // A7：失败时钟一并重来，别让旧时间窗立刻再次放弃
     // 换来源/地址/模型都是"用户已经改好配置"：退避必须立刻复位（A3），
     // 否则改完还要空等最多 30 秒才出译文，看起来就是"改了没用"。
     this.resetTranslateBackoff();
