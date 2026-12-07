@@ -819,3 +819,40 @@ test('A12：被放弃的句子即使已被 lastFinalTexts 淘汰，恢复时仍�
   assert.equal(posted[posted.length - 1].seq, 1);
   assert.equal(engine.gaveUpTextBySeq.has(1), false, '重新排队后不再留存（改由交付/再放弃决定）');
 });
+
+// ================= A21：worker 回包异常的兜底与来源门 =================
+test('A21：onmessageerror 丢掉回包后，在途任务按 origin 重投并放行队列', (t) => {
+  const { engine, sent } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.transQueue.push({ kind: 'backlog', seq: 4, text: 'old line', at: Date.now() });
+  engine.pumpTranslate();
+  assert.equal(engine.inFlight?.origin, 'backlog', '前提：在途的是一条补译任务');
+  assert.equal(sent.filter((m) => m.type === 'TRANSLATE').length, 1);
+
+  engine.handleWorkerMessageError();   // 模拟 onmessageerror（消息解析失败，回包已丢）
+
+  // 旧实现只把 inFlight 清成 null：既不重投也不泵 —— 该句译文永久丢失（或要等 75s 看门狗）。
+  assert.equal(engine.inFlight?.origin, 'backlog', '必须按 origin 重投并立刻泵出（不升级成 final）');
+  assert.equal(engine.transQueue.length, 0, '重投的任务应立刻被泵出');
+  assert.equal(sent.filter((m) => m.type === 'TRANSLATE').length, 2, '丢掉一次回包就该重投一次');
+  assert.ok(engine.translateWatchdog, '重投后要看护新任务（否则慢回包会让 inFlight 永久挂住）');
+  assert.equal(engine.inFlight.attempts, 1, '重投要累加尝试次数（放弃判据依赖它兜底）');
+});
+
+test('A21：测试回包同样只接受当前 worker 来的（来源门在 test 分支之前）', (t) => {
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  const seen = [];
+  engine.translateTestResolver = (r) => seen.push(r);
+
+  // 来自**别的** worker（旧实例）的迟到测试回包：不能结算当前测试
+  engine.handleWorkerMessage({ type: 'TRANSLATION', test: true, ok: true, text: 'Hi' }, { postMessage() {} });
+  assert.equal(seen.length, 0, '非当前 worker 的测试回包必须被丢弃');
+
+  // 来自当前 worker：正常结算（写入 resolver 后清空）
+  engine.handleWorkerMessage({ type: 'TRANSLATION', test: true, ok: true, text: 'Hi' });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].ok, true);
+  assert.equal(seen[0].text, 'Hi');
+  assert.equal(engine.translateTestResolver, null, '结算后 resolver 必须清空');
+});

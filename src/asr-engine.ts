@@ -390,6 +390,9 @@ export class AsrEngine {
           try {
             preStream = await this.acquireSystemAudioStream();
           } catch (e: any) {
+            // A18：这条 INIT 若已被 STOP/新 INIT 作废，就**不能**再发 ERROR / requestStop ——
+            // 两个宿主都把 ERROR 收敛成"停止整场会话"，会把刚起来的新会话误杀。
+            if (epoch !== this.sessionEpoch) return;
             this.log('系统音频捕获失败或已取消: ' + (e?.message || e));
             const cancelled = e?.name === 'NotAllowedError' || e?.name === 'AbortError';
             this.sink.toPanel({
@@ -453,10 +456,9 @@ export class AsrEngine {
           this.log('标点模型初始化失败: ' + e);
         }
       }
-      if (epoch !== this.sessionEpoch) {
-        preStream?.getTracks().forEach((t) => t.stop());
-        return;
-      }
+      // 注（A22）：这里**不需要**再校验代次 —— 从上面 waitForWasm 之后到 pipeline.start 之间
+      // 只有同步的 wasm 调用（createRecognizer / OfflinePunctuation），STOP/INIT 插不进来。
+      // 真正的守卫是 waitForWasm 之后那一处，以及下面 system 分支里消费 preStream 之前那一处。
       this.sendStatus(this.reconnectSource === 'system' ? '' : 'waiting');
       await this.pipeline!.start();
       // 坑：capture streamId 有效期很短，必须在消费前一刻才签发。此刻 WASM/模型已就绪，
@@ -476,6 +478,9 @@ export class AsrEngine {
           this.log('系统音频接入管道失败: ' + (e?.message || e));
           // ?.：preStream 在成功分支会被置空（所有权移交），这里的窄化 TS 拿不到；语义不变
           preStream?.getTracks().forEach((t) => t.stop());
+          // A18（同一类遗漏出口）：pipeCaptureStream 内部有 await（AudioWorklet addModule 等），
+          // 失败时这条 INIT 可能已被作废 —— 再发 ERROR/requestStop 会把新会话收敛掉。
+          if (epoch !== this.sessionEpoch) return;
           this.sink.toPanel({ type: 'ERROR', message: `系统音频接入失败: ${e?.message || e}` });
           this.sink.requestStop();
         }
@@ -488,6 +493,12 @@ export class AsrEngine {
       // A14：失败出口统一释放采集流（成功路径已把 preStream 置空，pipeCaptureStream 的
       // 自身失败分支也已停过一次 —— stop() 幂等，重复调用无害）。
       try { preStream?.getTracks().forEach((t) => t.stop()); } catch { /* 流已结束 */ }
+      // A18（与成功路径的三处校验同口径）：被作废的旧 INIT 失败时不得发 ERROR/requestStop，
+      // 否则会把新会话收敛掉。只留一行日志，便于排查"异常但没收敛"的原因。
+      if (epoch !== this.sessionEpoch) {
+        this.log('INIT 异常但会话已换代，忽略（不收敛）: ' + (e?.message || e));
+        return;
+      }
       const raw = e?.message || String(e);
       const desc = raw === ERR_MODEL_MISSING
         ? tSync(this.currentLang, 'asrModelMissingRuntime')
@@ -504,6 +515,12 @@ export class AsrEngine {
     this.sessionEpoch++;
     this.reconnectTabId = null;
     this.reconnectStreamId = null;
+    // A19：先清文本状态再停 pipeline —— `pipeline.stop()` 会同步回调 `onTextChanged('')`，而
+    // handleTextChanged 在 usePunct 分支用 `lastPunctText || text` 兜底：不先清掉，这句空文本
+    // 会把旧字幕再广播一遍（与 init 的 A13 同口径）。
+    this.lastText = '';
+    this.prevSentence = '';
+    this.lastPunctText = '';
     this.stopAudio();
     this.destroyTranslateWorker();
     this.translateEnabled = false;
@@ -513,9 +530,6 @@ export class AsrEngine {
     // 字幕重新写回缓存并推给显示端，表现为"点了停止字幕又复活"。
     this.punctPending = false;
     this.punctEpoch++;
-    this.lastText = '';
-    this.prevSentence = '';
-    this.lastPunctText = '';
     this.levelEnv = 0;
     this.lastLevelSentAt = 0;
   }
@@ -545,7 +559,9 @@ export class AsrEngine {
 
   resendCurrentText() {
     if (this.lastText || this.prevSentence) {
-      const display = displayCase(this.lastText);
+      // A20：显示层平时渲染的是**带标点**的文本（lastPunctText），重发也要同口径，
+      // 否则浮窗重连后会从"带标点版"退回"无标点版"，看起来像标点突然失效。
+      const display = displayCase(this.lastPunctText || this.lastText);
       // 带上当前已完成句号：浮窗因 SW 回收重载后 lastDoneSeq 归零，需要靠这条
       // RESEND 把显示端与引擎的序号重新对齐，否则新句流式译文会被丢弃/错挂。
       this.sink.toDisplay({
@@ -648,11 +664,24 @@ export class AsrEngine {
           '）。请检查 translation-worker.js 是否随构建一起部署。');
       }
     };
-    this.translateWorker.onmessageerror = () => {
-      this.log('翻译 worker 消息解析失败（已跳过该条）');
-      this.inFlight = null;
-    };
+    this.translateWorker.onmessageerror = () => this.handleWorkerMessageError();
     this.translateWorker.onmessage = (e) => this.handleWorkerMessage(e.data || {}, e.target);
+  }
+
+  /**
+   * worker 回包解析失败（onmessageerror）。**这条回包已经丢了，但在途任务不能跟着蒸发**（A21）：
+   * 旧实现只把 `inFlight` 清成 null —— 既不重投也不泵，该句的译文就永久丢失（要等 75s 看门狗
+   * 才轮到下一条，而且是靠"放弃并重投"的路径）；这里按 **origin** 原样重投并立刻放行队列。
+   */
+  private handleWorkerMessageError() {
+    this.log('翻译 worker 消息解析失败（已跳过该条，任务将重投）');
+    const abandoned = this.inFlight;
+    this.inFlight = null;
+    this.clearTranslateWatchdog();
+    if (abandoned) {
+      this.requeueTranslateJob(abandoned.origin, abandoned.seq, abandoned.text, abandoned.attempts ?? 0);
+    }
+    this.pumpTranslate();
   }
 
   /**
@@ -662,6 +691,10 @@ export class AsrEngine {
    */
   private handleWorkerMessage(m: any, from?: any) {
     if (m.type !== 'TRANSLATION') return;
+    // 来源校验放在**最前面**（A21）：worker 重建/换实例后，旧实例的迟到回包既不能动新实例的
+    // 在途记账，也不能结算新实例的「测试翻译」（以前测试回包走在这道门之前，旧 worker 的
+    // 迟到测试结果会把正在跑的新测试提前结算掉）。
+    if (from !== undefined && from !== this.translateWorker) return;
     if (m.test) {
       this.finishTranslateTest({
         ok: !!m.ok && !!m.text,
@@ -671,8 +704,6 @@ export class AsrEngine {
       });
       return;
     }
-    // 来源校验：worker 重建/换实例后，旧实例的迟到回包不能动新实例的在途记账。
-    if (from !== undefined && from !== this.translateWorker) return;
     // 坑：回包按 seq + 会话代次对账。实测发现 opus-mt 的 tokenizer/生成会对文本做
     // 规范化改写（大小写/标点/空格），按 text 全等比对会让几乎所有回包对不上号而被
     // 整体丢弃（表现为一条译文都出不来）。worker 原样回传 seq/gen：串行单在途下，
