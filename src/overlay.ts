@@ -20,10 +20,8 @@ export interface OverlayOptions {
   // ——"字幕窗口与悬浮窗共同调节大小"的核心语义。页内卡片式的自由拖拽与
   // 位置持久化在此模式下无意义（要挪字幕直接挪窗口），一并关闭。
   fill?: boolean;
-  // 填充模式的定位方式：默认 fixed + 100vw/100vh（宿主 = 整个窗口，扩展悬浮窗用）。
-  // 纯 Web 版的字幕舞台只是页面里的一块区域，fixed 的百分比会按视口解析而溢出，
-  // 故置 true 改为 absolute + 100%（宿主元素需自带 position:relative）。
-  absoluteFill?: boolean;
+  // 填充模式恒为 fixed + 100vw/100vh（宿主 = 整个窗口）。原 absoluteFill 选项是死代码，
+  // 全仓无调用方传 true，已删除。
   // 叠层内点了锁定按钮后的上行通道。扩展 = chrome.runtime.sendMessage（默认实现）；
   // 纯 Web 版的字幕浮窗与面板是**两个窗口**，chrome 消息不存在，必须换成跨窗口通道，
   // 否则浮窗里点锁定面板毫无反应（静默失效）。
@@ -59,7 +57,6 @@ export class Overlay {
   private mountTarget: () => HTMLElement;
   private trackFullscreen: boolean;
   private fill = false;
-  private absoluteFill = false;
   private onLockChanged: ((locked: boolean) => void) | null;
   private onNoticeDismiss: (() => void) | null = null;
 
@@ -94,6 +91,12 @@ export class Overlay {
   /** 当前字幕行显示的是哪条状态文案（STATUS_TEXT 的 key）。语言中途切换时用它重译；
    *  一旦有真实字幕/状态被清除就置空，避免把已显示的字幕重新盖成"正在等待音频"。 */
   private _statusKey = '';
+  /** 最近一次 STATUS_CHANGED 的状态（浮窗侧用来识别"新会话开始"；内容页收不到该消息）。 */
+  private _lastStatus = '';
+  /** 收到会话起点信号（STATUS_TEXT 'waiting'）但还不能确定是"新会话"还是"重连自愈"：
+   *  内容页同样收不到 STATUS_CHANGED，靠这条标记 + 下一条消息的形态来区分（见 O1 注释）。
+   *  重连会紧跟一条带 seq 的 OVERLAY_TEXT（RESEND_CURRENT_TEXT），此时要保留本场数据。 */
+  private _sessionStartPending = false;
   /** 常驻提示元素（助手暂停/掉线/采集失败的**原因**）。 */
   private noticeEl: HTMLDivElement | null = null;
   private _lookbackEnabled = true;
@@ -118,7 +121,6 @@ export class Overlay {
     this.storageKey = options.storageKey || 'tmspeech_overlay';
     this.trackFullscreen = options.trackFullscreen !== false;
     this.fill = options.fill === true;
-    this.absoluteFill = options.absoluteFill === true;
     this.onLockChanged = options.onLockChanged ?? null;
     this.onNoticeDismiss = options.onNoticeDismiss ?? null;
     this.mountTarget = options.mountTarget
@@ -129,14 +131,14 @@ export class Overlay {
     }
   }
 
-  // 全屏挂载：页面进 HTML5 全屏后，浏览器只绘制全屏元素，body 下其他节点不渲染，
-  // 所以 bilibili 等站全屏视频时字幕会被盖掉。media 元素 append 子节点会被当作回退内容
-  // 忽略，故就近挂到其祖先容器。position:fixed 不随父容器变化，坐标语义不变。
+  // 全屏挂载：页面进 HTML5 全屏后，浏览器只绘制全屏元素及其子树，body 下其他节点不渲染。
+  // 其它全屏元素（有普通容器）仍就近挂到全屏元素里：字幕能显示，position:fixed 坐标语义不变。
+  // **已知限制**（台账 O3）：全屏元素本身就是媒体元素（video/audio/iframe…）时，把它挂到
+  // 祖先容器是无效的——祖先根本不在全屏绘制树里（还会把叠层移出 body）。这种情况只能留在
+  // body，表现就是"媒体元素自身全屏时无法叠加字幕"，不再假装修好了。
   private fullscreenMount(): HTMLElement {
-    let el: HTMLElement | null = document.fullscreenElement as HTMLElement | null;
-    while (el && /^(VIDEO|AUDIO|IFRAME|EMBED|OBJECT)$/.test(el.tagName)) {
-      el = el.parentElement;
-    }
+    const el = document.fullscreenElement as HTMLElement | null;
+    if (el && /^(VIDEO|AUDIO|IFRAME|EMBED|OBJECT)$/.test(el.tagName)) return document.body;
     return el || document.body;
   }
 
@@ -160,7 +162,7 @@ export class Overlay {
     overlay.id = 'tmspeech-overlay';
     this.overlay = overlay;
     const s = overlay.style;
-    s.position = this.absoluteFill ? 'absolute' : 'fixed';
+    s.position = 'fixed';
     s.zIndex = '2147483647';
     s.padding = '24px 32px';
     s.background = 'rgba(10,10,20,0.75)';
@@ -183,10 +185,9 @@ export class Overlay {
       s.left = '0';
       s.top = '0';
       s.transform = 'none';
-      // absoluteFill：宿主是页面里的一块区域而非整个窗口，百分比必须按宿主盒解析，
-      // 用 100vw/100vh 会按视口算而溢出到宿主之外（Web 版字幕舞台用这条）。
-      s.width = this.absoluteFill ? '100%' : '100vw';
-      s.height = this.absoluteFill ? '100%' : '100vh';
+      // 填充模式的宿主恒为整个窗口：尺寸按视口取 100vw/100vh。
+      s.width = '100vw';
+      s.height = '100vh';
       s.minWidth = '0';
       s.maxWidth = 'none';
       s.borderRadius = '0';
@@ -201,9 +202,11 @@ export class Overlay {
     // 同步体内按当前 _overlayBgMode 立即重涂一次；异步回调读到的 prefs 若不同会再次覆盖。
     this.paintOverlayChrome();
 
+    // 台账 O5：storage.get 可能 reject（扩展被重载后上下文失效、隐私模式等）。
+    // 宽松读语义：读不到就当"未锁定"，但不能留下未处理的 rejection。
     storage.get('tmspeech_locked').then(r => {
       if (r.tmspeech_locked) { this._locked = true; this.applyLock(); }
-    });
+    }).catch(() => {});
 
     storage.get('tmspeech_prefs').then(r => {
       const prefs = (r['tmspeech_prefs'] as any) || {};
@@ -215,7 +218,7 @@ export class Overlay {
       if (BG_MODES.includes(bgMode)) this._overlayBgMode = bgMode;
       this.applyFeatureToggles();
       this.paintOverlayChrome();
-    });
+    }).catch(() => {});   // 台账 O5：读不到偏好就沿用内存默认值，不抛未处理 rejection
 
     this.prevEl = document.createElement('div');
     this.textEl = document.createElement('div');
@@ -271,12 +274,15 @@ export class Overlay {
         // 观感上就是提示错乱。状态一律由 offscreen 在真实转换点经 STATUS_TEXT 下发。
         // ponytail: _pendingText 处理 TEXT_CHANGED 先于 overlay 创建（重连时），create 后立即替换
         if (this._pendingText) { this.textEl.textContent = this._pendingText; this._pendingText = ''; }
+        // 台账 O1：运行中隐藏再显示时，状态文案（如"正在等待音频"）仍在内存里，补回字幕行，
+        // 否则再显示后是一块空白（destroy 不再清 _statusKey，正为此）。
+        else if (this._statusKey) this.textEl.textContent = tSync(this._lang, this._statusKey);
       }
       if (this.transEl) {
         this.transEl.style.fontSize = Math.round(fs * 0.6) + 'px';
         this.transEl.style.textShadow = this.subtitleShadow();
       }
-    });
+    }).catch(() => {});   // 台账 O5：字号/语言读不到就用默认（36px / 中文）
     this.stackInner.appendChild(this.prevEl);
     this.stackInner.appendChild(this.textEl);
 
@@ -334,7 +340,7 @@ export class Overlay {
         }
         if (px(d.width)) this.overlay.style.width = d.width;
         if (px(d.height)) this.overlay.style.height = d.height;
-      });
+      }).catch(() => {});   // 台账 O5：位置读不到就停在默认位，不抛未处理 rejection
 
       new ResizeObserver(() => this.scheduleSave()).observe(overlay);
     }
@@ -351,13 +357,23 @@ export class Overlay {
     this.latencyWrap = null; this.latencyDot = null; this.latencyText = null; this.latencyTip = null;
     this.noticeEl = null;
     this._lastLatencyMs = null;
-    // 叠层实例在内容页里跨会话复用：不清回看缓冲的话，同一页面第二场会话会把
-    // 上一场的字幕正文展示出来（面板侧已按“新会话清旧句”处理，这里漏了）。
-    // lastDoneSeq 也要归零，否则新会话首句流式译文会被当成“更早句 backlog”。
+    // 台账 O1：回看缓冲 / lastDoneSeq / _statusKey 是**会话级**数据，不能在这里清 ——
+    // 运行中隐藏字幕只是 DOM 开关，再显示后还要接着用（清会话数据在 resetSessionState，
+    // 由"新会话起点"触发）。台账 O2：_pendingText 是 DOM 级暂存，随本层一起丢弃。
+    this._pendingText = '';
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+  }
+
+  /** 清掉会话级数据（台账 O1）。只在**新会话起点**调用：
+   *   · 浮窗侧：STATUS_CHANGED 从非 Running 跃迁到 Running；
+   *   · 内容页（收不到 STATUS_CHANGED）：STATUS_TEXT('waiting') 后第一条字幕消息
+   *     （带正 seq 的 OVERLAY_TEXT 除外 —— 那是 RECONNECT 补发，同场会话要保留）；
+   *   · 兜底：SENTENCE_DONE 的 seq 重新从 1 开始（且本场已有完成句）。
+   *  运行中隐藏/显示字幕（OVERLAY_TOGGLE → destroy/create）绝不能走这里。 */
+  private resetSessionState() {
     this.recentSentences.length = 0;
     this.lastDoneSeq = 0;
     this._statusKey = '';
-    if (this.saveTimer) clearTimeout(this.saveTimer);
   }
 
   /** 运行时语言切换（面板切语言后经宿主扇出）：刷新叠层内所有静态文案。
@@ -386,13 +402,29 @@ export class Overlay {
       case 'SET_LANG':
         this.setLanguage(String(msg.lang || ''));
         break;
+      case 'STATUS_CHANGED':
+        // 台账 O1：会话级数据只在"新会话真正开始"时清。运行中隐藏/显示字幕是
+        // OVERLAY_TOGGLE 的 DOM 开关，不是会话结束。判据：状态从非 Running 跃迁到 Running
+        // （同一场会话重复上报 Running 不会清）。内容页收不到这条消息，另有 seq 兜底。
+        if (msg.status === 'Running' && this._lastStatus !== 'Running') this.resetSessionState();
+        this._lastStatus = String(msg.status || '');
+        break;
       case 'OVERLAY_TEXT':
+        // 台账 O1：会话起点待定的第一判定点。带正 seq = RESEND_CURRENT_TEXT 的重连补发，
+        // 说明本场会话还在（保留回看/序号，只按 seq 重新对齐）；否则是新会话的首句，先清。
+        if (this._sessionStartPending) {
+          this._sessionStartPending = false;
+          if (!(typeof msg.seq === 'number' && msg.seq > 0)) this.resetSessionState();
+        }
         this._statusKey = '';
         // RESEND_CURRENT_TEXT 会带 seq：浮窗/叠层重载后用它把 lastDoneSeq 和引擎对齐。
         if (typeof msg.seq === 'number' && msg.seq >= 0) this.lastDoneSeq = msg.seq;
         this.setOverlayText(msg.prev || '', msg.current || '');
         break;
       case 'TEXT_CHANGED':
+        // 台账 O1：会话起点待定且先来了流式文本（正常新会话里 OVERLAY_TEXT 在前，这里只是
+        // 兜底）——清掉上一场会话级数据再显示。
+        if (this._sessionStartPending) { this._sessionStartPending = false; this.resetSessionState(); }
         // 真有字幕了 → 说明"没声音"的那条提示已经过期，撤掉（否则一直挂在顶部是噪音）
         this._statusKey = '';
         if (msg.text) this.clearNotice();
@@ -404,24 +436,37 @@ export class Overlay {
         this.setNotice(msg.level === 'error' ? 'error' : 'info', String(msg.message || ''));
         break;
       case 'STATUS_TEXT':
+        // 台账 O1 兜底（内容页收不到 STATUS_CHANGED）：引擎 init 就绪时会发一次
+        // STATUS_TEXT('waiting')，是**会话起点**信号；但 SW 冷启动自愈（bg RECONNECT）
+        // 也会补发同一个 key——那还是同一场会话，不能清回看。所以这里只记"待定"，
+        // 由下一条消息的形态判定：带正 seq 的 OVERLAY_TEXT=重连补发（保留数据），
+        // 其余字幕消息=真正的会话起点（先清再处理）。见下方各分支。
+        if (msg.key === 'waiting') this._sessionStartPending = true;
         // 状态文案（正在加载模型 / 正在等待音频 / 请选择共享屏幕）与字幕文本分流：
         // 只写当前字幕行，会被随后的真实字幕自然覆盖；不进回看缓冲、不参与译文绑定。
         // key 为空表示"清除状态"（例如音频已拿到、接下来就该出字了）。
         this._statusKey = msg.key ? String(msg.key) : '';
         this.setText(this._statusKey ? tSync(this._lang, this._statusKey) : '');
         break;
-      case 'SENTENCE_DONE':
+      case 'SENTENCE_DONE': {
+        // 台账 O1 兜底：内容页收不到 STATUS_CHANGED，用"句序号重新从 1 开始"判定新会话——
+        // 上一场已有完成句（lastDoneSeq≥1）却又收到 seq=1，只可能是新会话/引擎重启；
+        // 不清的话回看会混入上一场字幕，当前句流式译文也会因序号错位被丢弃。
+        const seq = Number(msg.seq) || 0;
+        if (this._sessionStartPending) {
+          this._sessionStartPending = false;
+          // seq>1：同场会话的重连自愈（序号只会前进），保留回看；否则是新会话首句。
+          if (seq <= 1) this.resetSessionState();
+        }
+        if (seq === 1 && this.lastDoneSeq >= 1) this.resetSessionState();
         // 坑：只收 SENTENCE_DONE 的终版文本入回看缓冲；流式 TEXT_CHANGED 是中间态，
         // 同一句话会反复到达，入缓冲会导致列表里同一句出现多次半成品。
         if (msg.text && this._lookbackEnabled) {
-          this.recentSentences.unshift({ text: String(msg.text), seq: Number(msg.seq) || undefined });
+          this.recentSentences.unshift({ text: String(msg.text), seq: seq || undefined });
           if (this.recentSentences.length > RECENT_MAX) this.recentSentences.length = RECENT_MAX;
         }
         // 句序号推进：刚完成句的序号由 offscreen 随消息带（seq>0 用真值，缺省按本地计数兜底）
-        {
-          const seq = Number(msg.seq) || 0;
-          this.lastDoneSeq = seq > 0 ? seq : this.lastDoneSeq + 1;
-        }
+        this.lastDoneSeq = seq > 0 ? seq : this.lastDoneSeq + 1;
         // 换句：手头的当前句译文立即移交"上一句"槽，当前行清空。
         // 坑：移交的前提是"当前句已有译文"。若该句的定稿翻译还没轮到（worker 慢），
         // 这里清空后它将以 backlog 补译的形式经 TRANSLATION_FINAL(seq) 归位到
@@ -444,7 +489,16 @@ export class Overlay {
         if (this.transEl) this.transEl.style.display = 'none';
         this.syncFillStackAlign();
         break;
+      }
       case 'TRANSLATION':
+        // 台账 O1：会话起点待定时先来的是新会话首句流式译文（seq=1）——清掉上一场数据，
+        // 否则 s===lastDoneSeq+1 不成立，这句译文会被当成"更早句 backlog"丢掉。
+        if (this._sessionStartPending) {
+          const ps = Number(msg.seq) || 0;
+          this._sessionStartPending = false;
+          // seq=1 是新会话首句；seq>1 只能是同场会话重连后继续翻译（序号不回退）。
+          if (ps === 1) this.resetSessionState();
+        }
         // 流式译文按句序号路由：当前句（seq === lastDoneSeq+1）进 transEl；
         // 上一句的迟到流式结果（seq === lastDoneSeq）补进 prevTransEl，不再污染当前行。
         if (msg.text) {
