@@ -83,6 +83,8 @@ export class Overlay {
   private reviewBtn: HTMLButtonElement | null = null;
   private reviewPanel: HTMLDivElement | null = null;
   private reviewOpen = false;
+  /** 回看面板是被 hover 自动展开的（台账 O12）：此时第一次点击只"确认打开"、不关闭。 */
+  private openedByHover = false;
   private reviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private _lang = 'zh_CN';
   /** 是否已收到运行中的 SET_LANG（面板切语言）。收到后 create() 的异步语言读取不能再覆盖它
@@ -303,6 +305,8 @@ export class Overlay {
     this.prevTransEl.style.cssText = [
       'color:#8ec9ff;font-weight:500;line-height:1.4;margin-top:1px;',
       'word-break:break-word;display:none;',
+      // 台账 O11：创建时就带上阴影（锁定态 create 会跳过 paintOverlayChrome，不能只靠重绘）
+      `text-shadow:${this.subtitleShadow()};`,
       this.fill ? 'flex:0 0 auto;min-height:0;' : '',
     ].join('');
     this.stackInner.appendChild(this.prevTransEl);
@@ -355,7 +359,7 @@ export class Overlay {
     this.overlay = null; this.prevEl = null; this.textEl = null; this.lockBtn = null;
     this.stackEl = null; this.stackInner = null;
     this.transEl = null; this.prevTransEl = null;
-    this.reviewBtn = null; this.reviewPanel = null; this.reviewOpen = false;
+    this.reviewBtn = null; this.reviewPanel = null; this.reviewOpen = false; this.openedByHover = false;
     if (this.reviewCloseTimer) { clearTimeout(this.reviewCloseTimer); this.reviewCloseTimer = null; }
     this.latencyWrap = null; this.latencyDot = null; this.latencyText = null; this.latencyTip = null;
     this.noticeEl = null;
@@ -732,6 +736,7 @@ export class Overlay {
   private closeReview() {
     if (!this.reviewPanel || !this.reviewBtn || !this.reviewOpen) return;
     this.reviewOpen = false;
+    this.openedByHover = false;
     this.reviewPanel.style.display = 'none';
     this.reviewPanel.textContent = '';
     this.reviewBtn.innerHTML = CHEVRON_UP_SVG;
@@ -779,7 +784,12 @@ export class Overlay {
     syncHandleVisibility();
     (this.reviewBtn as any).__syncVisibility = syncHandleVisibility;
 
-    this.reviewBtn.onmouseenter = () => { this.reviewBtn!.style.opacity = '1'; this.openReview(); };
+    this.reviewBtn.onmouseenter = () => {
+      this.reviewBtn!.style.opacity = '1';
+      // 台账 O12：记录"这次是 hover 打开的"，让紧随其后的第一次点击不把它关掉
+      this.openedByHover = true;
+      this.openReview();
+    };
     this.reviewBtn.onmouseleave = () => {
       syncHandleVisibility();
       if (this.reviewCloseTimer) clearTimeout(this.reviewCloseTimer);
@@ -789,6 +799,9 @@ export class Overlay {
     this.reviewPanel.onmouseleave = () => { this.closeReview(); };
     this.reviewBtn.onclick = (e) => {
       e.stopPropagation();
+      // 台账 O12：hover 自动展开后，用户的第一次点击是"确认打开"而不是"关掉"
+      //（否则鼠标移到把手上点一下，面板必然闪一下消失，像是按钮坏了）。
+      if (this.reviewOpen && this.openedByHover) { this.openedByHover = false; return; }
       if (this.reviewOpen) this.closeReview(); else this.openReview();
     };
   }
@@ -854,7 +867,7 @@ export class Overlay {
 
   private teardownReview() {
     this.reviewBtn?.remove(); this.reviewPanel?.remove();
-    this.reviewBtn = null; this.reviewPanel = null; this.reviewOpen = false;
+    this.reviewBtn = null; this.reviewPanel = null; this.reviewOpen = false; this.openedByHover = false;
     if (this.reviewCloseTimer) { clearTimeout(this.reviewCloseTimer); this.reviewCloseTimer = null; }
   }
 
@@ -912,10 +925,11 @@ export class Overlay {
         s.border = '1px solid rgba(255,255,255,0.06)';
         break;
     }
-    const shadow = `text-shadow:${this.subtitleShadow()};`;
-    for (const el of [this.prevEl, this.textEl, this.transEl]) {
-      if (!el) continue;
-      el.style.cssText = el.style.cssText.replace(/text-shadow:[^;]*;?/, shadow);
+    // 台账 O11：所有字幕行（含上一句译文行）统一走直接赋值。以前用 cssText.replace 只替换
+    // 已存在的 text-shadow，prevTransEl 创建时本来就没有该属性 → 永远补不上；而且循环漏了它。
+    const shadow = this.subtitleShadow();
+    for (const el of [this.prevEl, this.textEl, this.transEl, this.prevTransEl]) {
+      if (el) el.style.textShadow = shadow;
     }
   }
 
@@ -969,8 +983,13 @@ export class Overlay {
       this.overlay!.style.transform = `translate(${dx}px, ${dy}px)`;
     };
 
-    this.overlay.onpointerup = () => {
+    // 台账 O13：拖拽收尾的唯一出口。pointerup 与 pointercancel 都走它：
+    // 触屏/笔拖到一半被系统取消时，以前只把 dragState 置空 → transform 残留、位置没落盘，
+    // 字幕停在半路且重载后跳回旧位置。取消视为"接受当前位移"，与松手一样提交。
+    const commitDrag = () => {
       if (!this.dragState) return;
+      // 拖拽途中叠层被隐藏/销毁：节点已摘除，没有可落盘的位置，清状态即收尾
+      if (!this.overlay) { this.dragState = null; return; }
       // 坑：位移必须取 move 阶段钳制后的 lastDx/lastDy，不能用 e.clientX 重算——
       // 指针在窗口外松手时原始坐标超界，落盘后字幕就停在屏幕外了。
       // transform 恒为 'none'（create 时已把位置换算成 px），这里无需再换算。
@@ -983,7 +1002,8 @@ export class Overlay {
       this.dragState = null;
     };
 
-    this.overlay.onpointercancel = () => { this.dragState = null; };
+    this.overlay.onpointerup = commitDrag;
+    this.overlay.onpointercancel = commitDrag;
   }
 
   private saveState() {
