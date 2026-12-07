@@ -481,6 +481,12 @@ try {
 // —— 启动 ——
 installWebHost();
 mountPanel(hooks);
+// 台账 H1：Web 版字幕浮窗是 fill 模式（叠层铺满整个窗口），没有"独立位置"可重置，
+// 「重置字幕位置」按钮点了必然无效。按钮在共享 UI 里，宿主按能力隐藏（host 侧也不再
+// 转发 RESET_OVERLAY_POSITION）。用 hidden 属性而不是 disabled：禁用态仍占位、还会让用户
+// 以为是暂时不可用；这里这个能力在 Web 版根本不存在。
+const btnResetOverlayWeb = document.getElementById('btnResetOverlay') as HTMLElement | null;
+if (btnResetOverlayWeb) btnResetOverlayWeb.hidden = true;
 preloadEngine(); // 内部自带"未隔离则不预热"的守卫（见 web/host.ts）
 void primeSubtitlePrefs();
 

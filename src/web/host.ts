@@ -510,8 +510,13 @@ export function installWebHost() {
 
       case 'SET_FONT_SIZE':
       case 'SET_PREV_OPTS':
-      case 'RESET_OVERLAY_POSITION':
         sendToPeer(msg);
+        return true;
+
+      case 'RESET_OVERLAY_POSITION':
+        // 台账 H1：Web 版字幕浮窗是 fill 模式（叠层铺满整个窗口），没有"独立位置"可重置
+        // ——overlay.handle 第一行就 if (this.fill) break。面板侧已把该按钮隐藏（见
+        // web/panel.ts），这里也不再发一条无人处理的空转发。
         return true;
 
       case 'SET_PUNCT':
@@ -680,15 +685,22 @@ export function isSubtitleWindowUsable(): boolean {
 
 // 会话开始前把面板的偏好快照推给浮窗（浮窗可能是刚打开的，尚未读到任何消息）
 export async function primeSubtitlePrefs(): Promise<void> {
-  const r = await storage.get(['tmspeech_prefs', LOCK_KEY, 'tmspeech_lang']);
+  let r: Record<string, any>;
+  try {
+    // 台账 H3：调用点全是 void primeSubtitlePrefs()，这里 reject 会变成未处理 rejection。
+    // 宽松读语义：读不到就直接不推 —— 浮窗 create() 本来也会自己读 storage。
+    r = await storage.get(['tmspeech_prefs', LOCK_KEY, 'tmspeech_lang']);
+  } catch {
+    return;
+  }
   const prefs = (r['tmspeech_prefs'] as any) || {};
-  // 只推显示端真正用得上的字段（台账 C6）：整包展开会把 translateApiKey / translateApiHeaders
-  // 这类敏感配置一起送进浮窗窗口的 JS 上下文，而浮窗完全不需要它们。
-  // 字段清单对齐 overlay.ts 的 PREFS_PATCH 分支与显示端偏好（fontSize/showPrev/prevOpacity
-  // 由 SET_FONT_SIZE / SET_PREV_OPTS 负责，这里带上无害，保持一次握手把显示设置补全）。
+  // 台账 C6：只推显示端真正用得上的字段，避免把 translateApiKey / translateApiHeaders
+  // 这类敏感配置送进浮窗窗口的 JS 上下文。
+  // 台账 H2：这里只推**运行中开关类**偏好 —— overlay.ts 的 PREFS_PATCH 只消费下面三个；
+  // 字号/上一句透明度走 SET_FONT_SIZE / SET_PREV_OPTS，且显示端 create() 会自己读 storage，
+  // 以前把 fontSize/showPrev/prevOpacity 混进来并没有消费方（还留下改字号后立刻刷新的窄竞态）。
   const displayPrefs: Record<string, any> = {};
-  for (const k of ['fontSize', 'showPrev', 'prevOpacity',
-                   'lookbackEnabled', 'latencyIndicatorEnabled', 'overlayBgMode']) {
+  for (const k of ['lookbackEnabled', 'latencyIndicatorEnabled', 'overlayBgMode']) {
     if (prefs[k] !== undefined) displayPrefs[k] = prefs[k];
   }
   sendToPeer({ type: 'PREFS_PATCH', ...displayPrefs });
