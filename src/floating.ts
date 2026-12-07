@@ -11,15 +11,59 @@ import { sendToHost } from './platform';
 import { MicCapture } from './mic-capture';
 import { SubtitleShell } from './subtitle-shell';
 
-// 与 background 的长连接：窗口关闭连接自动断开，bg 侧清 floatingPort
-const port = chrome.runtime.connect({ name: 'floating' });
-// 坑：MV3 的 SW 空闲会终止并断开所有端口——悬浮窗不能就此失聪。
-// 断线后整页重载：init 重建连接，bg 的 floating 分支会补发 STATUS_CHANGED
-// 并让 offscreen 重发当前句文本，UI 状态从 storage 还原。3s 防抖避免重载循环。
-(window as any).__tmFloatLoaded = Date.now();
-port.onDisconnect.addListener(() => {
-  if (Date.now() - (window as any).__tmFloatLoaded > 3000) window.location.reload();
-});
+// 与 background 的长连接：窗口关闭连接自动断开，bg 侧清 floatingPort。
+// 坑（B16）：MV3 的 SW 空闲会终止并断开所有端口 —— 悬浮窗不能就此失聪。以前这里只在
+// "页面加载超过 3s"时整页 reload，3s 内的断开**什么都不做**：端口连同监听一起失效，
+// 之后的 onMessage 永不触发（停止按钮看起来还能点、mic 采集令永远来不了）。
+// 现在：断开先短退避重连（500ms → 1s → 2s），连续 3 次都连不上才整页 reload ——
+// reload 会丢 mic 采集与 UI 状态，只作最后手段，也避免"刚打开就自爆"的重载循环。
+const FLOAT_RECONNECT_MAX = 3;
+let port: chrome.runtime.Port;
+let reconnectAttempt = 0;
+let reconnectTimer: any = null;
+
+/** 建立（或重建）长连接，并把消息/断开监听挂到**新**端口上。 */
+function connectPort() {
+  let p: chrome.runtime.Port;
+  try {
+    p = chrome.runtime.connect({ name: 'floating' });
+  } catch {
+    // 扩展上下文已作废（卸载/重载）：重连毫无意义，让页面随窗口一起消亡
+    console.warn('[TM Float] 扩展上下文已失效，停止重连');
+    return;
+  }
+  port = p;
+  p.onMessage.addListener(handlePortMessage);
+  p.onDisconnect.addListener(() => {
+    if (port !== p) return;   // 已被更新的端口取代：别动
+    console.log('[TM Float] 端口断开，准备重连');
+    scheduleReconnect();
+  });
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  if (reconnectAttempt >= FLOAT_RECONNECT_MAX) {
+    // 连续多次重连都没成功：退回整页 reload（init 重建连接、UI 从 storage 还原）
+    window.location.reload();
+    return;
+  }
+  const delay = Math.min(2000, 500 * Math.pow(2, reconnectAttempt));
+  reconnectAttempt++;
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connectPort(); }, delay);
+}
+
+/** 端口消息处理：mic 采集令交给本窗口的采集端，其余交给共享浮窗外壳。 */
+function handlePortMessage(msg: any) {
+  // 收到任何消息都说明链路真的通了（bg 在 onConnect 时必发 STATUS_CHANGED）：
+  // 把退避计数清零，避免"偶尔断两次就 reload"。
+  reconnectAttempt = 0;
+  if (msg?.type === 'MIC_CAPTURE_START') { void micHost.start(); return; }
+  if (msg?.type === 'MIC_CAPTURE_STOP') { micHost.stop(); return; }
+  shell.handle(msg);
+}
+
+connectPort();
 
 // ---- 麦克风采集宿主（mic 音源）----
 // Chrome 不允许 offscreen 文档做 getUserMedia 麦克风采集（直接 NotAllowedError），
@@ -83,11 +127,8 @@ const shell = new SubtitleShell({
 });
 
 // ---- 消息处理 ----
-port.onMessage.addListener((msg: any) => {
-  if (msg?.type === 'MIC_CAPTURE_START') { void micHost.start(); return; }
-  if (msg?.type === 'MIC_CAPTURE_STOP') { micHost.stop(); return; }
-  shell.handle(msg);
-});
+// 监听由 connectPort() 挂到**每个**端口实例上（含重连后的新端口），这里不再单独挂：
+// 只挂在初始端口上正是 B16 的成因（断开重连后新端口没人听）。
 
 // 窗口关闭/重载即停采集：轨道随之释放，避免麦克风指示灯常亮
 window.addEventListener('pagehide', () => micHost.stop());
