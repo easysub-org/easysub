@@ -46,6 +46,11 @@ let bus: BroadcastChannel | null = null;
 let peerSeen = false;
 let helloTimer: any = null;
 let peerWatchTimer: any = null;
+//: 台账 S12：stopChannel() 之后通道就作废了。以前只清定时器/关 BC，模块级状态全留着，
+//: sendToPeer 也照旧往已关闭的通道投消息 —— 重新 init 前再次发送等于石沉大海。
+let stopped = false;
+//: 台账 S12：兜底 window 监听必须能被摘掉，所以要具名（以前是匿名函数，永不移除）。
+let winMessageListener: ((e: MessageEvent) => void) | null = null;
 // 本实例的配对号（见文件头）。面板侧自己生成、写进浮窗 URL；浮窗侧从 URL 读取。
 let pairId = '';
 export function setChannelPairId(id: string) { pairId = id || ''; }
@@ -75,13 +80,20 @@ function postViaOpener(msg: any) {
   try { w.postMessage({ from: role, pair: pairId, msg }, location.origin); } catch { /* 已关闭 */ }
 }
 
-export function sendToPeer(msg: any): boolean {
+/**
+ * 投递一条消息给对端。
+ *
+ * 返回 void（台账 S10）：以前恒返回 `true`（无 bus、无 opener 时照样 true），是"送达"的
+ * 假承诺，且全仓没有任何调用方使用这个返回值 —— 在线与否请用 `hasPeer()` /
+ * `web/panel.ts` 的 waitForPeer。
+ */
+export function sendToPeer(msg: any): void {
+  if (stopped) return;                       // 台账 S12：通道已停，不再投递
   const payload = { from: role, pair: pairId, msg };
   if (bus) {
-    try { bus.postMessage(payload); return true; } catch { /* 通道已关闭，退回 opener */ }
+    try { bus.postMessage(payload); return; } catch { /* 通道已关闭，退回 opener */ }
   }
   postViaOpener(msg);
-  return true;
 }
 
 export function hasPeer(): boolean { return peerSeen; }
@@ -98,8 +110,16 @@ export function resetPeerSeen() { peerSeen = false; }
 let onPeerLost: (() => void) | null = null;
 export function setPeerLostHandler(fn: (() => void) | null) { onPeerLost = fn; }
 
+// 「失联之后又收到消息」的回调（台账 S6）。
+// 注意它与 initChannel 的 onPeerReconnected **不是一回事**：后者只在"握手完成"（收到
+// __ready）时触发，而 __ready 只由浮窗发给面板 —— 浮窗自己永远收不到，所以浮窗侧的
+// "恢复"必须靠这里。浮窗用它撤掉失联降级提示（那提示是常驻的，不撤就一直挂着）。
+let onPeerBack: (() => void) | null = null;
+export function setPeerBackHandler(fn: (() => void) | null) { onPeerBack = fn; }
+
 export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconnected?: () => void) {
   role = r;
+  stopped = false;                          // 台账 S12：允许 stopChannel 之后重新 init
   handler = onMessage;
   onPeerReady = onPeerReconnected ?? null;
   // 两个角色对"多久没入站算失联"的容忍度不同（见 SUBTITLE_PEER_LOST_MS 注释）
@@ -111,8 +131,15 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
 
   const dispatch = (msg: any) => {
     if (!msg || typeof msg !== 'object') return;
+    // 台账 S6：上一刻还判着"对端失联"、现在收到任何消息 = 通道恢复了。
+    // 通知宿主撤销失联降级提示（浮窗侧唯一能拿到这个信号的地方；见 setPeerBackHandler）。
+    const wasLost = lostNotified;
     lastPeerMsgAt = Date.now();
     lostNotified = false;
+    if (wasLost) {
+      peerSeen = true;
+      try { onPeerBack?.(); } catch (err) { console.error('[EasySub] 对端恢复回调异常', err); }
+    }
 
     if (msg.type === '__hello') {
       peerSeen = true;
@@ -170,7 +197,8 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
   // window 兜底通道仅在无 BroadcastChannel 时启用：BC 可用时它是纯冗余（双向
   // 都走广播），而 window 通道谁都能投递，没必要常驻一个伪造消息的入口。
   if (!bus) {
-    window.addEventListener('message', (e: MessageEvent) => {
+    // 具名保存：stopChannel 要能摘掉它（台账 S12；匿名函数永远移不掉）。
+    winMessageListener = (e: MessageEvent) => {
       // 同源校验：window 通道谁都能投递，不校验 origin 的话，任意同浏览器页面都能
       // 伪造 {from:'subtitle', msg:{type:'STOP_RECOGNITION'}} 之类的控制消息。
       // file:// 下两侧 origin 都是字符串 "null"，等值比较依然成立。
@@ -178,7 +206,8 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
       const d = e.data;
       if (!d || d.from === role || !('msg' in d) || !pairedWithUs(d.pair)) return;
       dispatch(d.msg);
-    });
+    };
+    window.addEventListener('message', winMessageListener);
   }
 
   // 心跳与失联看门狗，两个角色都要：
@@ -205,8 +234,20 @@ export function initChannel(r: ChannelRole, onMessage: MsgHandler, onPeerReconne
 }
 
 export function stopChannel() {
+  // 台账 S12：停 = 真的停。除了定时器与通道，还要摘掉 window 监听、清掉模块级状态，
+  // 并置 stopped 让 sendToPeer 之后直接 return（否则"已停止"的通道仍会投递）。
+  stopped = true;
   if (helloTimer) { clearInterval(helloTimer); helloTimer = null; }
   if (peerWatchTimer) { clearInterval(peerWatchTimer); peerWatchTimer = null; }
+  if (winMessageListener) {
+    window.removeEventListener('message', winMessageListener);
+    winMessageListener = null;
+  }
   try { bus?.close(); } catch { /* 已关闭 */ }
   bus = null;
+  // 只复位"通道/握手"的记忆：handler 与两个回调保留（重新 init 会覆盖），
+  // 但这三个不清的话，stop 之后 hasPeer() 仍为真、下一次 init 也不会重新走握手。
+  peerSeen = false;
+  readySent = false;
+  awaitingPeerReady = true;
 }

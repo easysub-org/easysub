@@ -8,11 +8,16 @@
 import { SubtitleShell } from '../subtitle-shell';
 import { storage } from '../platform';
 import { getLang, tSync } from '../i18n';
-import { initChannel, sendToPeer, setPeerLostHandler, setChannelPairId, PAIR_PARAM } from './channel';
+import {
+  initChannel, sendToPeer, setPeerLostHandler, setPeerBackHandler, setChannelPairId, PAIR_PARAM,
+} from './channel';
 
 // 配对号从 URL 读（面板开窗时带上）：同源可能同时存在多对"面板 + 浮窗"，
 // 都挂在同一个 BroadcastChannel 上，只靠 from 角色过滤挡不住串台。
-setChannelPairId(new URLSearchParams(location.search).get(PAIR_PARAM) || '');
+// 台账 S8：**空串有明确含义** = 用户手写地址/收藏夹直接打开的无配对窗口（没有面板可归属，
+// 也没有会话在跑），下面用它决定"要不要装失联看门狗 / 显示哪条说明"。
+const pairFromUrl = new URLSearchParams(location.search).get(PAIR_PARAM) || '';
+setChannelPairId(pairFromUrl);
 
 // —— 置顶后原窗的收尾（台账 U2）——
 // 置顶时 pipRoot 被搬进画中画文档，本窗只剩深色 body 背景。这里记下置顶前的窗口尺寸，
@@ -111,11 +116,10 @@ function applyHostRect(host: Window, r: any) {
 
 // —— 通道：来自面板的消息（显示类 / 状态类 / 偏好类）——
 initChannel('subtitle', (msg) => {
-  if (msg?.type === 'STOP_RECOGNITION') {
-    // 面板侧已自行收敛会话，这里只需把显示端也归位（按钮禁用）
-    shell.handle({ type: 'STATUS_CHANGED', status: 'Stopped' });
-    return;
-  }
+  // 注（台账 S11）：这里以前还有一条 `STOP_RECOGNITION` 分支，但**面板从不给浮窗发这条**
+  // —— host.stopSession 发的是 `STATUS_CHANGED Stopped`（web/host.ts:216），同名消息只存在
+  // "浮窗 → 面板"方向（本文件 onStop/onPipClosed）。那条分支不可达，已删除；将来若真要做
+  // "面板把停止转发给显示端"，协议加在这里并同时改 host。
   if (msg?.type === '__panel_unload') {
     // 面板页关掉/刷新了：引擎随之消失，字幕不可能再来——停止按钮置灰并提示
     shell.handle({ type: 'STATUS_CHANGED', status: 'Stopped' });
@@ -141,13 +145,25 @@ initChannel('subtitle', (msg) => {
 //   · 不覆盖主字幕行（误报时会把用户正在读的字幕擦成"识别已停止"）；
 //   · 只挂一条常驻提示（点一下可关；真实字幕再次到达时 overlay 也会自动清掉它）。
 // 真正的"面板已经没了"由面板侧自己的生命周期收尾，不在这里替它下结论。
-setPeerLostHandler(() => {
-  void getLang().then((lang) => {
-    // 文案必须与"只降级、不断言停止"的语义一致（N2）：webPanelLost 写的是"识别已停止"，
-    // 那属于"确定面板没了"的场景；这里的静默可能只是模型加载阻塞主线程。
-    shell.handle({ type: 'NOTICE', level: 'info', message: tSync(lang, 'webPanelUnresponsive') });
+if (pairFromUrl) {
+  setPeerLostHandler(() => {
+    void getLang().then((lang) => {
+      // 文案必须与"只降级、不断言停止"的语义一致（N2）：webPanelLost 写的是"识别已停止"，
+      // 那属于"确定面板没了"的场景；这里的静默可能只是模型加载阻塞主线程。
+      shell.handle({ type: 'NOTICE', level: 'info', message: tSync(lang, 'webPanelUnresponsive') });
+    });
   });
-});
+  // 台账 S6：失联提示是**常驻**的，但失联是**瞬时**的 —— 对端一恢复就必须撤掉它，否则
+  // 它会一直挂在字幕上方直到下一句真实字幕到达（长时间静音就一直挂着）。
+  // 用 setPeerBackHandler 而不是 initChannel 的第三参：那个回调只在收到 `__ready` 时触发，
+  // 而 `__ready` 只由浮窗发给面板，浮窗自己永远收不到。
+  setPeerBackHandler(() => { shell.handle({ type: 'NOTICE', level: 'info', message: '' }); });
+} else {
+  // 台账 S8：手写打开的孤儿窗口。以前这里照样装 8s/20s 看门狗，20 秒后必然弹出
+  // "面板暂时无响应…识别仍在运行"——而实际上根本没有面板、没有会话，提示与事实相反。
+  // 现在改成一次性说明（STATUS_TEXT 随语言切换重译，也不会自己消失误导用户）。
+  shell.handle({ type: 'STATUS_TEXT', key: 'webSubtitleOrphan' });
+}
 
 // 本窗关闭：先把面板几何恢复原样（页面还在时才能动 opener），再通知面板。
 // 顺序不能反——先发消息的话，面板收到时本窗的关闭流程可能已经走完，

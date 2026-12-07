@@ -240,6 +240,8 @@ const strings: Record<string, Record<string, string>> = {
     // 浮窗 8s/20s 静默的降级提示用：面板加载大模型时主线程会阻塞十几秒，此时既不置
     // Stopped 也不覆盖字幕行，文案必须如实说"仍在运行"，不能沿用上面的"识别已停止"。
     webPanelUnresponsive: '面板暂时无响应，字幕可能延迟；识别仍在运行',
+    // 台账 S8：手写打开 subtitle.html 的孤儿窗口（没有面板可归属）
+    webSubtitleOrphan: '这个窗口需要从控制面板打开（直接打开本页收不到字幕）',
     sourceOutsideTip: '想在浏览器之外的软件上用字幕？试试改一下音频来源',
     // —— 麦克风音源（采集在悬浮字幕窗内，PCM 经 bg 转发给 offscreen）——
     // 无「麦克风设备」选择项：设备由 Chrome 授权弹窗选择并记住，扩展内不重复该 UI
@@ -320,6 +322,10 @@ const strings: Record<string, Record<string, string>> = {
     micGrantTip: '若未弹出授权框（此前点过「阻止」时不会再弹），点下面的「打开授权页」重新授权后再试。',
     // 麦克风错误模态里那个"去授权"按钮（台账 S3：permission.html 之前根本没有任何入口）
     micGrantOpen: '打开授权页',
+    // 台账 S9：浮窗自己的窗口标题（以前复用 appTitle="易字幕 开发版本"，任务栏里与面板同名）
+    floatTitle: '易字幕 字幕浮窗',
+    // 台账 S5：置顶失败要让用户看见（以前只有 console）
+    floatPinFailed: '置顶失败：浏览器不允许开画中画窗口，字幕仍在原窗口显示',
     floatPin: '置顶显示',
     floatUnpin: '取消置顶',
     floatFontUp: '放大字号',
@@ -583,6 +589,7 @@ const strings: Record<string, Record<string, string>> = {
     // Degraded hint for the floating window's silence watchdog: the panel may simply be
     // blocking its main thread while loading the model, so the copy must not claim a stop.
     webPanelUnresponsive: 'The panel is not responding; subtitles may be delayed. Recognition is still running.',
+    webSubtitleOrphan: 'Open this window from the control panel — a page opened directly here never receives subtitles.',
     sourceOutsideTip: 'Want subtitles in apps outside the browser? Try switching the audio source.',
     // —— Microphone source (captured in the floating window, PCM relayed via bg to offscreen) ——
     // No "microphone device" picker: Chrome's permission prompt lets the user choose the
@@ -654,6 +661,8 @@ const strings: Record<string, Record<string, string>> = {
     startFailed: 'Start failed: {m}',
     micGrantTip: 'If no prompt appeared (nothing pops up again once you have blocked it), press "Open permission page" below, allow the microphone, then retry.',
     micGrantOpen: 'Open permission page',
+    floatTitle: 'EasySub Subtitles',
+    floatPinFailed: 'Pin failed: the browser refused a Picture-in-Picture window — subtitles stay in this window',
     floatPin: 'Pin on top',
     floatUnpin: 'Unpin',
     floatFontUp: 'Increase font size',

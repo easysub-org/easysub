@@ -13,6 +13,29 @@ import { storage } from './platform';
 
 const FS_MIN = 18;
 const FS_MAX = 72;
+//: 默认字号。必须与显示端（overlay.ts 的 `prefs.fontSize || 36`）和面板滑块
+//: （ui-body.html 的 `<input id="fontSizeSlider" value="36">`）一致 —— 以前这里是隐式的
+//: `fontSize = 34`：全新用户屏幕上按 36 渲染、A± 的基线却是 34，于是**第一次点「A+」画面
+//: 纹丝不动**（34+2=36），「A−」却从 36 跳到 32（台账 S1）。
+export const FS_DEFAULT = 36;
+
+/**
+ * 字号归一（纯函数，便于单测）：非有限值（NaN / undefined / null / 空串）→ `null`
+ * （由调用方决定兜底），其余夹到 FS_MIN..FS_MAX。
+ *
+ * 为什么不能继续用 `typeof x === 'number'`：`typeof NaN === 'number'` —— NaN 一旦进基线，
+ * A± 永远算出 NaN，并把 `NaNpx` 写进样式、把 NaN 写进偏好（Web 版 JSON 化后又变 null）。
+ * 与 panel.ts 的 `syncFontSizeFromHost`（`Number.isFinite` + 夹取）保持同一口径（台账 S4）。
+ */
+export function clampFontSize(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(FS_MAX, Math.max(FS_MIN, n));
+}
+
+/** 置顶失败原因的人话文案（i18n 键，见 applyLang/notifyPinFailed） */
+const PIN_FAILED_KEY = 'floatPinFailed';
 
 export interface SubtitleShellOptions {
   // 叠层的位置持久化键：扩展悬浮窗与 Web 浮窗各自独立，避免互相覆盖坐标
@@ -46,9 +69,16 @@ export class SubtitleShell {
   /** 是否已收到运行中的 SET_LANG。loadPrefs 的异步语言读取发起更早，
    *  resolve 时不能覆盖用户刚切的新语言。 */
   private langFromMessage = false;
-  private fontSize = 34;
+  private fontSize = FS_DEFAULT;
+  /** 是否已经拿到/改过字号（A± 或宿主消息）。loadPrefs 的异步读发起更早，resolve 时
+   *  不能把用户刚调的字号覆盖回存储里的旧值 —— 与 langFromMessage 同一套防覆盖。 */
+  private fontSizeTouched = false;
   private running = false;
   private pipWin: Window | null = null;
+  /** 置顶请求进行中（requestWindow 是异步的，await 之前 pipWin 仍是 null）——台账 S5 */
+  private pinBusy = false;
+  /** 字号落库的串行链（台账 S3）：A± 连点会并发"读整包 → 写整包"，不串行就会互相覆盖 */
+  private fontChain: Promise<void> = Promise.resolve();
 
   // Document PiP 入口：按规范 [Exposed=Window] 只挂在 window 上
   // （document.documentPictureInPicture 恒为 undefined）；document 仅作兜底兼容。
@@ -82,9 +112,12 @@ export class SubtitleShell {
   // 状态类由浮窗自用（停止按钮可用态）。
   handle(msg: any) {
     // 字号基线必须与下发值保持同步：A+/A− 是基于 this.fontSize 自增自减的。
-    // 面板把字号调到 60 后这里若还停在旧值 34，点一下 A+ 会先跳回 36 并把 36 写进偏好。
-    if (msg?.type === 'SET_FONT_SIZE' && typeof msg.fontSize === 'number') {
-      this.fontSize = Math.min(FS_MAX, Math.max(FS_MIN, msg.fontSize));
+    // 面板把字号调到 60 后这里若还停在旧值，点一下 A+ 会先跳回去并把错值写进偏好。
+    // 非有限值一律**忽略**（宿主确实会带 `fontSize: undefined`，见 background.ts 的
+    // ensureOverlay）：不能让 NaN/undefined 把基线打坏（台账 S4）。
+    if (msg?.type === 'SET_FONT_SIZE') {
+      const next = clampFontSize(msg.fontSize);
+      if (next !== null) { this.fontSize = next; this.fontSizeTouched = true; }
     }
     if (msg?.type === 'STATUS_CHANGED') {
       this.running = msg.status === 'Running';
@@ -96,6 +129,18 @@ export class SubtitleShell {
         this.lang = lang;
         this.langFromMessage = true;
         this.applyLang();   // 工具条 title/aria-label/document.title
+      }
+    }
+    // 坑：PREFS_PATCH 的 fontSize 在 overlay 侧**没有消费者**（它的 PREFS_PATCH 分支只认
+    // lookbackEnabled / latencyIndicatorEnabled / overlayBgMode），SET_FONT_SIZE 才是唯一
+    // 生效通道。Web 浮窗打开时会 shell.handle({type:'PREFS_PATCH', ...prefs}) 推整包偏好，
+    // 不在这里转译的话，握手推送的字号到不了显示端，A± 基线也会与屏幕不一致。
+    if (msg?.type === 'PREFS_PATCH' && msg.fontSize !== undefined) {
+      const fs = clampFontSize(msg.fontSize);
+      if (fs !== null) {
+        this.fontSize = fs;
+        this.fontSizeTouched = true;
+        this.overlay.handle({ type: 'SET_FONT_SIZE', fontSize: fs });
       }
     }
     this.overlay.handle(msg); // SET_LANG 继续下发给叠层刷新状态文案/回看/延迟提示
@@ -123,8 +168,11 @@ export class SubtitleShell {
       if (!this.langFromMessage) this.lang = storedLang;
       const pr = await storage.get('tmspeech_prefs');
       const prefs = (pr['tmspeech_prefs'] as any) || {};
-      if (typeof prefs.fontSize === 'number') {
-        this.fontSize = Math.min(FS_MAX, Math.max(FS_MIN, prefs.fontSize));
+      // 台账 S1/S4：没有偏好 / 值非法（NaN、null）→ 一律用默认 36，并**下发一次**。
+      // 以前"没有偏好就什么都不下发"，显示端用自己的默认值、shell 的基线却停在 34，
+      // 导致第一次点 A± 的步进对不上屏幕上的字号。已收到过字号（touched）时不覆盖。
+      if (!this.fontSizeTouched) {
+        this.fontSize = clampFontSize(prefs.fontSize) ?? FS_DEFAULT;
         this.overlay.handle({ type: 'SET_FONT_SIZE', fontSize: this.fontSize });
       }
       this.applyLang();
@@ -140,15 +188,23 @@ export class SubtitleShell {
       }
       this.btnPin.onclick = () => {
         if (this.pipWin) { this.exitPip(); return; }
-        if (!dpi) return;
-        this.pinToPip().catch((e) => console.log('[EasySub] 置顶失败:', e));
+        // 台账 S5：requestWindow 是异步的，await 之前 pipWin 仍是 null —— 连点会发两次
+        // 置顶请求（第二次通常被浏览器拒，只有 console 报错，用户以为"按钮没反应"；
+        // 两次都成功则留下一个没人管的空画中画窗口）。加闸并让失败可见。
+        if (!dpi || this.pinBusy) return;
+        this.pinBusy = true;
+        this.pinToPip()
+          .catch((e) => { this.notifyPinFailed(e); })
+          .finally(() => { this.pinBusy = false; });
       };
     }
     if (this.btnFontUp) this.btnFontUp.onclick = () => {
+      this.fontSizeTouched = true;
       this.fontSize = Math.min(FS_MAX, this.fontSize + 2);
       this.persistFontSize();
     };
     if (this.btnFontDown) this.btnFontDown.onclick = () => {
+      this.fontSizeTouched = true;
       this.fontSize = Math.max(FS_MIN, this.fontSize - 2);
       this.persistFontSize();
     };
@@ -175,6 +231,18 @@ export class SubtitleShell {
     if (!this.btnPin) return;
     this.btnPin.classList.toggle('pinned', !!this.pipWin);
     this.applyLang();
+  }
+
+  /**
+   * 置顶失败要让用户看见（台账 S5）。用叠层的**状态行**而不是 NOTICE：
+   * NOTICE 被点击时会走 onNoticeDismiss —— 在"会话没在跑"的情况下那会直接把浮窗关掉，
+   * 而置顶失败恰恰常见于会话空闲时，用 NOTICE 等于"点一下就把窗口关了"。
+   * 状态行会在下一句真实字幕（TEXT_CHANGED）时被自然覆盖，且随语言切换重译。
+   */
+  private notifyPinFailed(e: unknown) {
+    console.log('[EasySub] 置顶失败:', e);
+    try { this.overlay.handle({ type: 'STATUS_TEXT', key: PIN_FAILED_KEY }); }
+    catch { /* 叠层还没建：只留日志 */ }
   }
 
   private onPipHide = () => {
@@ -221,13 +289,21 @@ export class SubtitleShell {
   }
 
   private persistFontSize() {
-    this.overlay.handle({ type: 'SET_FONT_SIZE', fontSize: this.fontSize });
-    this.opts.onFontSize?.(this.fontSize);
-    storage.get('tmspeech_prefs').then(r => {
+    const size = this.fontSize;
+    this.overlay.handle({ type: 'SET_FONT_SIZE', fontSize: size });
+    this.opts.onFontSize?.(size);
+    // 台账 S2：**get 与 set 一起**放进 catch（97e2d97 只补了 set；扩展上下文失效时
+    // chrome.storage.get 同样会 reject，会留下一条未处理 rejection）。
+    // 台账 S3：同一实例内串行化 —— A± 连点并发"读整包 → 写整包"时，后写者会用自己读到的
+    // 旧快照覆盖前一次；串行链保证每次都基于上一次写完的最新整包，且值没变就不写。
+    // 注：面板与浮窗是两个文档，跨文档的丢更新窗口在本文件内无法彻底消除（面板的
+    // prefsChain 只管本文件内），这一点在报告里如实列出；这里消掉的是浮窗自身的自相覆盖。
+    this.fontChain = this.fontChain.then(async () => {
+      const r = await storage.get('tmspeech_prefs');
       const prefs = (r['tmspeech_prefs'] as any) || {};
-      // 写失败（Web 配额满/隐私模式）只影响"下次记住字号"，不能变成未处理的 rejection
-      storage.set({ tmspeech_prefs: { ...prefs, fontSize: this.fontSize } }).catch(() => {});
-    });
+      if (prefs.fontSize === size) return;            // 值没变：不写（多数重复触发落这里）
+      await storage.set({ tmspeech_prefs: { ...prefs, fontSize: size } });
+    }).catch(() => { /* 写失败只影响"下次记住字号"：保持宽松，但绝不抛未处理 rejection */ });
   }
 
   // 供宿主/调试查询当前置顶状态（画中画窗口是否打开）
@@ -246,7 +322,9 @@ export class SubtitleShell {
       this.btnStop.title = tr('btnStop');
       this.btnStop.setAttribute('aria-label', tr('btnStop'));
     }
-    document.title = tr('appTitle');
+    // 台账 S9：浮窗的窗口身份是"字幕浮窗"，不是面板。以前复用 appTitle
+    //（"易字幕 开发版本"），任务栏里与主面板同名、还带"开发版本"字样，用户分不清。
+    document.title = tr('floatTitle');
     // 台账 C5：<html lang> 静态是 zh-CN，面板切英文后浮窗/画中画文档仍是中文语言标记
     //（读屏、浏览器翻译、断词都按它）。lang 目前只有 zh_CN / en 两种。
     document.documentElement.lang = this.lang === 'zh_CN' ? 'zh-CN' : 'en';
