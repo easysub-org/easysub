@@ -59,7 +59,8 @@ export interface HelperInfo {
   pairingRequired?: boolean;
   paired: boolean;
   /**
-   * 第二步（带 `?token=` 的复探）**是否真的拿到过答案**。
+   * 第二步（带令牌的复探；扩展端走 `X-EasySub-Token` 请求头，网页端/旧助手降级为
+   * `?token=`）**是否真的拿到过答案**。
    *
    * 坑（独立审查抓的）：第二步是带令牌问"这个浏览器配过没有"，它可能瞬时失败（助手重启中、
    * 端口抖动），此时 `paired` 只能退回第一步的 false —— 调用方若据此判定"没配对"，
@@ -337,25 +338,49 @@ export async function saveHelperSession(session: HelperSession): Promise<void> {
   }
 }
 
-export async function clearHelperSession(): Promise<void> {
-  await storage.remove(SESSION_KEY);
-}
-
 export async function pairHelper(port: number, code: string, label?: string): Promise<PairSuccess | PairFailure> {
   const data = await fetchJson(`${helperBaseUrl(port)}/api/pair`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code, label: (label || navigator.userAgent || 'browser').slice(0, 80) }),
   }, PAIR_TIMEOUT_MS);
-  if (data && data.ok && typeof data.token === 'string') {
-    return { ok: true, token: data.token, label: String(data.label || '') };
+  // 2xx 正常响应
+  if (data && !data.__status) {
+    // 台账 HF1：token 判据必须与 loadHelperSession 的"有效会话"一致（空串=无效）。
+    // 否则助手/代理返回 {ok:true, token:""} 时这里报"配对成功"、写库并继续启动，
+    // 随后 startHelperSource 走 HELPER_SILENT，下次打开又要求配对（契约自相矛盾）。
+    if (data.ok === true && typeof data.token === 'string' && data.token) {
+      return { ok: true, token: data.token, label: String(data.label || '') };
+    }
+    // 2xx 但不符合配对响应契约（ok 非 true / token 缺失或空串）。若响应自带结构化 code
+    // 就保留它（个别实现用 200+{ok:false,code} 表达业务失败），否则归为 bad_response ——
+    // 提示"更新助手/响应不合契约"，而不是误导成"连不上助手"。
+    return {
+      ok: false,
+      code: typeof data.code === 'string' && data.code ? data.code : 'bad_response',
+      message: String(data.message || ''),
+    };
   }
-  const body = (data && data.__body) || {};
-  return {
-    ok: false,
-    code: String(body.code || 'failed'),
-    message: String(body.message || ''),
-  };
+
+  // 台账 HF2：非 2xx 要按状态细分 —— 以前一律落 'failed'，被渲染成"连不上助手/请确认助手
+  // 窗口已打开"，429 限流也报成网络问题，排查方向完全错。
+  if (data && typeof data.__status === 'number') {
+    const status = data.__status;
+    const body = data.__body || {};
+    if (status === 429) {
+      // 助手对连续失败做限流：语义等同"被临时锁定"（文案让用户去助手窗口点「换一个」）
+      return { ok: false, code: 'locked', message: String(body.message || '') };
+    }
+    // 4xx 且带结构化 code：这是业务失败（bad_code / code_expired / forbidden…），保留原码。
+    // 404 与 5xx 一律按"服务端拒绝/版本不匹配"处理，不让 body 里的杂项 code 误导用户。
+    if (status < 500 && status !== 404 && body.code) {
+      return { ok: false, code: String(body.code), message: String(body.message || '') };
+    }
+    return { ok: false, code: 'server_error', message: `HTTP ${status}` };
+  }
+
+  // 仅 data == null（fetch 失败/超时/CORS 被拦）才是真正的"连不上助手"
+  return { ok: false, code: 'failed', message: '' };
 }
 
 
@@ -368,6 +393,10 @@ export function helperErrorKey(code: string): string {
     case 'code_expired':
     case 'expired': return 'helperPairErrExpired';
     case 'locked': return 'helperPairErrLocked';
+    // 台账 HF1：2xx 但缺令牌 —— 服务端响应不合契约
+    case 'bad_response': return 'helperPairErrBadResponse';
+    // 台账 HF2：非 2xx 且没有结构化业务码（含 404/5xx）—— 助手拒绝了这次配对
+    case 'server_error': return 'helperPairErrServer';
     case 'no_code': return 'helperPairErrNoCode';
     // 助手窗口的「启动/暂停」总开关处于暂停（默认）：不是错误，是等用户去按启动
     case 'paused': return 'helperPaused';
@@ -378,7 +407,7 @@ export function helperErrorKey(code: string): string {
 //: 配对阶段才会出现的 code；其它（capture_failed / backend_unavailable / resample_unavailable …）
 //: 都是**运行期**错误，不能再套"配对失败"的文案 —— 那会把用户引去重新配对。
 const PAIRING_CODES = ['bad_code', 'code_expired', 'expired', 'locked', 'no_code',
-                       'failed', 'forbidden', 'not_paired'];
+                       'failed', 'forbidden', 'not_paired', 'bad_response', 'server_error'];
 
 export function helperErrorMessage(code: string, fallback: string, lang: string): string {
   const language = lang || 'zh_CN';
@@ -395,7 +424,6 @@ export function helperErrorMessage(code: string, fallback: string, lang: string)
 export interface HelperSourceOptions {
   port: number;
   token: string;
-  source?: 'system' | 'mic';
   /** PCM 交给宿主（宿主再喂 engine.feedMicChunk）——**唯一的音频出口** */
   onPcm: (samples: Float32Array, sampleRate: number) => void;
   onError?: (message: string, code?: string) => void;
