@@ -282,6 +282,9 @@ export class Overlay {
         this.transEl.style.fontSize = Math.round(fs * 0.6) + 'px';
         this.transEl.style.textShadow = this.subtitleShadow();
       }
+      // 台账 O10：上面回填了状态/暂存文本，文字栈的自然高度变了；此处必须重算一次，
+      // 否则 create() 同步段那次判定发生在"内容为空"时，fill 模式首帧恒居中。
+      this.syncFillStackAlign();
     }).catch(() => {});   // 台账 O5：字号/语言读不到就用默认（36px / 中文）
     this.stackInner.appendChild(this.prevEl);
     this.stackInner.appendChild(this.textEl);
@@ -374,6 +377,14 @@ export class Overlay {
     this.recentSentences.length = 0;
     this.lastDoneSeq = 0;
     this._statusKey = '';
+    // 台账 O7：屏上译文槽也是"上一场"的内容 —— 浮窗在错误保留路径下跨会话复用时，
+    // 新会话首句 SENTENCE_DONE 会把残留的 transEl 搬进 prevTransEl 显示（错挂）。
+    // 只清译文槽：prevEl/textEl 交给新会话消息覆盖（提前清 textEl 会把正在显示的字擦掉）。
+    if (this.transEl) { this.transEl.textContent = ''; this.transEl.style.display = 'none'; }
+    if (this.prevTransEl) { this.prevTransEl.textContent = ''; this.syncPrevTrans(); }
+    // 延迟读数同样属于上一场：清掉并收起指示灯，等新会话的 LATENCY_UPDATE 再填充。
+    this._lastLatencyMs = null;
+    if (this.latencyWrap) this.latencyWrap.style.display = 'none';
   }
 
   /** 运行时语言切换（面板切语言后经宿主扇出）：刷新叠层内所有静态文案。
@@ -410,11 +421,11 @@ export class Overlay {
         this._lastStatus = String(msg.status || '');
         break;
       case 'OVERLAY_TEXT':
-        // 台账 O1：会话起点待定的第一判定点。带正 seq = RESEND_CURRENT_TEXT 的重连补发，
-        // 说明本场会话还在（保留回看/序号，只按 seq 重新对齐）；否则是新会话的首句，先清。
-        if (this._sessionStartPending) {
+        // 台账 O8：不再用"没有 seq 的 OVERLAY_TEXT"判定新会话 —— 重连自愈时实时文本与
+        // resend 会赛跑，实时那条先到就会误清新会话。只有带正 seq 的 RESEND 能说明
+        // "本场还在"，用它取消待定即可；真正的判定留给带 seq 的 SENTENCE_DONE/TRANSLATION。
+        if (this._sessionStartPending && typeof msg.seq === 'number' && msg.seq > 0) {
           this._sessionStartPending = false;
-          if (!(typeof msg.seq === 'number' && msg.seq > 0)) this.resetSessionState();
         }
         this._statusKey = '';
         // RESEND_CURRENT_TEXT 会带 seq：浮窗/叠层重载后用它把 lastDoneSeq 和引擎对齐。
@@ -422,9 +433,8 @@ export class Overlay {
         this.setOverlayText(msg.prev || '', msg.current || '');
         break;
       case 'TEXT_CHANGED':
-        // 台账 O1：会话起点待定且先来了流式文本（正常新会话里 OVERLAY_TEXT 在前，这里只是
-        // 兜底）——清掉上一场会话级数据再显示。
-        if (this._sessionStartPending) { this._sessionStartPending = false; this.resetSessionState(); }
+        // 台账 O8：流式文本不能用来判定会话边界（重连自愈时它常比 resend 先到）。
+        // 待定标记留到带 seq 的消息再结算，避免把同场会话的回看/序号误清。
         // 真有字幕了 → 说明"没声音"的那条提示已经过期，撤掉（否则一直挂在顶部是噪音）
         this._statusKey = '';
         if (msg.text) this.clearNotice();
@@ -436,11 +446,11 @@ export class Overlay {
         this.setNotice(msg.level === 'error' ? 'error' : 'info', String(msg.message || ''));
         break;
       case 'STATUS_TEXT':
-        // 台账 O1 兜底（内容页收不到 STATUS_CHANGED）：引擎 init 就绪时会发一次
+        // 台账 O1/O8 兜底（内容页收不到 STATUS_CHANGED）：引擎 init 就绪时会发一次
         // STATUS_TEXT('waiting')，是**会话起点**信号；但 SW 冷启动自愈（bg RECONNECT）
-        // 也会补发同一个 key——那还是同一场会话，不能清回看。所以这里只记"待定"，
-        // 由下一条消息的形态判定：带正 seq 的 OVERLAY_TEXT=重连补发（保留数据），
-        // 其余字幕消息=真正的会话起点（先清再处理）。见下方各分支。
+        // 也会补发同一个 key——那还是同一场会话，不能清回看。所以只记"待定"，
+        // 结算点限定为**带 seq 的消息**：带正 seq 的 OVERLAY_TEXT（RESEND）取消待定，
+        // SENTENCE_DONE/TRANSLATION 的 seq<=1 才是新会话、seq>1 是继续的同一场。
         if (msg.key === 'waiting') this._sessionStartPending = true;
         // 状态文案（正在加载模型 / 正在等待音频 / 请选择共享屏幕）与字幕文本分流：
         // 只写当前字幕行，会被随后的真实字幕自然覆盖；不进回看缓冲、不参与译文绑定。
@@ -584,12 +594,16 @@ export class Overlay {
         this._showPrev = msg.showPrev;
         this._prevOpacity = (msg.prevOpacity ?? 35) / 100;
         if (this.prevEl) this.prevEl.style.opacity = String(this._prevOpacity);
+        // 台账 O6：原文行的显隐必须与译文行一样立刻生效。以前只改 _showPrev，紧接着的
+        // syncFillStackAlign 又按陈旧的 _prevWantedShown 把原文行重新显示出来 →"半失效"。
+        this.applyPrevVisibility();
         if (this.prevTransEl) { this.prevTransEl.style.opacity = String(this._prevOpacity); this.syncPrevTrans(); }
         this.syncFillStackAlign();
         break;
       case 'RESET_OVERLAY_POSITION':
         if (this.fill) break; // 填充模式无独立位置，重置无意义
-        storage.remove(this.storageKey);
+        // 台账 O9：扩展上下文失效时会 reject，不能留下未处理 rejection
+        storage.remove(this.storageKey).catch(() => {});
         if (this.overlay) {
           // 重置为屏幕中心。与 create() 同理：先按 50%+translate 定位，再立即换算成
           // 绝对像素并清 transform——不留"left:50% + translate(-50%)"中间态，
@@ -1051,16 +1065,23 @@ export class Overlay {
     this.syncFillStackAlign();
   }
 
+  /** 上一句原文行的显隐单一入口（台账 O6）：由 `_showPrev` + 当前文本重算
+   *  `_prevWantedShown` 并立即写 display。`syncFillStackAlign` 只在此基础上做"空间不足时
+   *  临时隐藏"，不再各自写一套 display（两套逻辑会让设置改动被陈旧值覆盖）。 */
+  private applyPrevVisibility() {
+    const want = this._showPrev && !!this.prevEl && !!this.prevEl.textContent;
+    this._prevWantedShown = want;
+    if (this.prevEl) {
+      // fill 模式用 -webkit-box 才能吃 line-clamp；非 fill 用默认块级（display 置空）。
+      this.prevEl.style.display = want ? (this.fill ? '-webkit-box' : '') : 'none';
+    }
+  }
+
   private setOverlayText(prev: string, current: string) {
     const pe = this.prevEl, te = this.textEl;
     if (!pe || !te) return;
-    const showPrev = this._showPrev && prev;
     pe.textContent = prev;
-    // fill 模式下上一句用 -webkit-box 才能吃 line-clamp；设回 '' 会退回块级、丢掉 2 行限制。
-    // 逻辑可见态记在 _prevWantedShown：空间不够时 syncFillStackAlign 会把它临时隐藏，
-    // 且下次消息到达时不能把"临时隐藏"当成用户的"不显示上一句"。
-    this._prevWantedShown = !!showPrev;
-    pe.style.display = showPrev ? (this.fill ? '-webkit-box' : '') : 'none';
+    this.applyPrevVisibility();
     te.textContent = current;
     this.syncPrevTrans();
   }
@@ -1073,8 +1094,9 @@ export class Overlay {
   private syncFillStackAlign() {
     if (!this.fill || !this.stackEl || !this.stackInner || !this.prevEl) return;
     const over = () => this.stackInner!.offsetHeight > this.stackEl!.clientHeight + 1;
-    // 先按"用户设置"恢复两行次要内容的逻辑态（前一次可能因空间不足被临时隐藏）
-    this.prevEl.style.display = this._prevWantedShown ? '-webkit-box' : 'none';
+    // 先按"用户设置"恢复两行次要内容的逻辑态（前一次可能因空间不足被临时隐藏）：
+    // 上一句原文行走单一入口重算，避免按陈旧 _prevWantedShown 把它显示回来（台账 O6）。
+    this.applyPrevVisibility();
     if (this.prevTransEl) {
       this.prevTransEl.style.display = (this._showPrev && this.prevTransEl.textContent) ? '' : 'none';
     }
