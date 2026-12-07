@@ -407,7 +407,7 @@ export class AsrEngine {
         }
       }
       if (needLoadModel) this.sendStatus('loadingModel');
-      await this.waitForWasm();
+      await this.waitForWasm(epoch);
       // A15：waitForWasm 可能等几十秒（216MB 模型、冷盘），期间用户可能已经 STOP 或重新 INIT。
       // 不校验代次就去 free/重建**共享**的 `window.__recognizer`，会把新会话正在用的识别器拆掉
       // （表现为新会话"识别中但永远没字幕"）。这里与下面 pipeline.start 前的那处校验同口径。
@@ -1163,18 +1163,23 @@ export class AsrEngine {
   private recoverGaveUp() {
     if (!this.gaveUpFinalBySeq.size) return;
     const seqs = Array.from(this.gaveUpFinalBySeq).sort((a, b) => a - b);
-    this.gaveUpFinalBySeq.clear();
     let recovered = 0;
     for (const seq of seqs) {
       this.translateFailSinceBySeq.delete(seq);   // 配置已变：给该句一个全新的重试窗口
       // A12：优先用"放弃时留存"的原文 —— lastFinalTexts 只留最近约 10 句，语速快时
       // 被放弃的那句早已被挤掉（放弃发生在首次失败 60s 后），只查它会静默跳过。
       const text = this.gaveUpTextBySeq.get(seq) ?? this.lastFinalTexts.get(seq);
-      if (!text) continue;
-      if (this.finalDoneBySeq.has(seq)) continue;
-      if (this.inFlight?.seq === seq) continue;
-      if (this.transQueue.some((j) => j.seq === seq)) continue;
-      if (recovered >= AsrEngine.BACKLOG_MAX) continue;
+      // E3：**逐条**删除记号，而不是进循环前 clear()。以前先把集合清空、再对超出容量的 seq
+      // continue —— 那些句子既没重新排队、也丢了记号（原文还留在内存里却永远查不到），
+      // 长缺模型期后导入模型只能补回最近 BACKLOG_MAX 句。
+      if (!text) { this.gaveUpFinalBySeq.delete(seq); continue; }
+      if (this.finalDoneBySeq.has(seq) || this.inFlight?.seq === seq
+          || this.transQueue.some((j) => j.seq === seq)) {
+        this.gaveUpFinalBySeq.delete(seq);   // 已有译文 / 在途 / 在队：这个记号不再需要
+        continue;
+      }
+      if (recovered >= AsrEngine.BACKLOG_MAX) break;   // 容量不够：**保留**这条及之后的记号
+      this.gaveUpFinalBySeq.delete(seq);
       this.gaveUpTextBySeq.delete(seq);   // 已重新排队：改由交付/再次放弃来决定它的去向
       this.transQueue.push({ kind: 'backlog', seq, text: normalizeForTranslate(text), at: Date.now() });
       recovered += 1;
@@ -1253,7 +1258,12 @@ export class AsrEngine {
     // A8：模型换了/修好了，之前放弃的句子要**真的补投**（清集合 + 用 lastFinalTexts 重排 backlog）。
     this.recoverGaveUp();
     if (this.translateEnabled) this.ensureTranslateWorker();
-    this.translateWorker?.postMessage({ type: 'RESET_MODEL_CACHE' });
+    // E6：与 sendTranslateConfig 同口径 —— 宿主直接调用本方法，postMessage 抛异常不该穿出引擎。
+    try {
+      this.translateWorker?.postMessage({ type: 'RESET_MODEL_CACHE' });
+    } catch (e) {
+      this.log('翻译缓存重置下发失败: ' + e);
+    }
     if (this.translateEnabled) this.pumpTranslate();
   }
 
@@ -1278,6 +1288,10 @@ export class AsrEngine {
       this.inFlight = null;
       this.transQueue.length = 0;
       this.streamSlot = null;
+      // E7：在途槽清空了，看门狗与"测试翻译"也必须一起收尾 —— 否则 75s 定时器白挂着，
+      // 而进行中的测试没人结算，面板只能等自己的 70s 超时才把按钮解开。
+      this.clearTranslateWatchdog();
+      this.finishTranslateTest({ ok: false, error: 'cancelled' });
       return;
     }
     this.translateWarned = false;
@@ -1345,7 +1359,13 @@ export class AsrEngine {
     // 队列里已有同 seq 的 final：它一定先跑完并交付定稿，不必再加一条补译
     if (this.transQueue.some(j => j.seq === seq && j.kind === 'final')) return;
     const existing = this.transQueue.find(j => j.seq === seq && j.kind === 'backlog');
-    if (existing) { existing.text = normalizeForTranslate(text); return; }
+    if (existing) {
+      existing.text = normalizeForTranslate(text);
+      // E9：文本换新了 → 重试预算也要重来，否则这句会带着上一版文本的失败次数很快撞上
+      // 次数兜底（12），而它其实还有完整的 60s 时间窗没用上。
+      existing.attempts = undefined;
+      return;
+    }
     this.transQueue.push({ kind: 'backlog', seq, text: normalizeForTranslate(text), at: Date.now() });
     this.clampBacklog();   // backlog 容量钳制：丢最老（seq 最小）的超出部分
     this.pumpTranslate();
@@ -1402,7 +1422,9 @@ export class AsrEngine {
   // 这里登记并挂监听，把"音频轨已死"的事实记在 adoptedAudioDead 上，接线时核对它，
   // 就能把静默失败变成一条说得清的错误。**未接线期间不上报**：那时会话可能还没被受理
   // （用户正停在模型引导卡上），报错只会打扰人；事实照记，接线时自然会判定。
-  adoptCaptureStream(stream: MediaStream) {
+  // E10：只由本类的 acquireSystemAudioStream 调用（宿主取流也是经它），改成 private ——
+  // 公开一个没人会调用的入口，容易被误当成宿主契约。
+  private adoptCaptureStream(stream: MediaStream) {
     if (this.captureStream === stream) return;
     if (this.adoptedStream !== stream) {
       this.adoptedStream = stream;
@@ -1474,6 +1496,10 @@ export class AsrEngine {
     const constraints: any = {
       audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId } },
     };
+    // E2：本函数要跨两次 getUserMedia（含 400ms 重试），期间用户可能已经 STOP 或重新 INIT。
+    // 迟到的采集流必须丢弃 —— 否则它会被接进一个已停止的会话，而 tabCapture 会**静音被捕获
+    // 标签页**（表现为"点了停止之后标签页一直没声音/共享指示器残留"），直到下次开始才恢复。
+    const epoch = this.sessionEpoch;
     // 坑："Error starting tab capture" 常见于上一次捕获刚被销毁就立刻开新流——
     // Chrome 侧旧流的释放是异步的，立即申请会被拒绝。失败后稍等重试一次。
     let stream: MediaStream;
@@ -1483,6 +1509,12 @@ export class AsrEngine {
       this.log('tab capture 启动失败，400ms 后重试一次: ' + e);
       await new Promise(r => setTimeout(r, 400));
       stream = await (navigator.mediaDevices.getUserMedia as any)(constraints);
+    }
+    // 两条路径都在这里汇合：统一校验一次（代次或管道已不在就丢弃这条流）
+    if (epoch !== this.sessionEpoch || !this.pipeline) {
+      stream.getTracks().forEach((t) => t.stop());
+      this.log('采集已过时会话（STOP/重新 INIT），丢弃这条 tab 流');
+      return;
     }
     await this.pipeCaptureStream(stream, 'tab');
   }
@@ -1525,7 +1557,8 @@ export class AsrEngine {
     if (!audio || !this.pipeline) return;
     if (!this.pageChunkLogged) {
       this.pageChunkLogged = true;
-      this.log(`[页面采音] 收到首块音频（${sampleRate || 16000}Hz）`);
+      // E8：与 feedMicChunk 用同一个判定函数，别在这里再内联一份「|| 16000」。
+      this.log(`[页面采音] 收到首块音频（${pickInputRate(sampleRate)}Hz）`);
     }
     const t0 = performance.now();
     this.feedMicChunk(audio, sampleRate);
@@ -1594,89 +1627,100 @@ export class AsrEngine {
     // ponytail: AudioWorklet 在独立音频线程持续读帧，主线程标点阻塞时照常缓冲
     const ctx = new AudioContext();
     this.audioCtx = ctx;
-    const source = ctx.createMediaStreamSource(stream);
-    await ctx.audioWorklet.addModule(this.resolveUrl('audio-worklet-processor.js'));
-    // 坑：await 之后必须核对 audioCtx 是否仍是自己。await 期间可能已有更新的一次初始化
-    // 接管；继续往下就会在"已不是当前"的 ctx 上建节点，而旧 ctx 无人 close。
-    if (this.audioCtx !== ctx) { ctx.close().catch(() => {}); return; }
+    // E1：建 ctx 之后整段包 try —— 失败时（addModule 被 CSP 拦、worklet 文件缺失、
+    // 建节点抛错）必须**在这里**就把 ctx 关掉：调用方随后会降级到 ScriptProcessor 并用
+    // 新 ctx 覆盖 this.audioCtx，旧 ctx（连同它的 MediaStreamSource）就再没人能 close ——
+    // Chrome 单文档约 6 个硬件音频上下文上限，几次降级后 new AudioContext() 直接抛错，
+    // 表现为"用几次之后彻底没声音"。
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      await ctx.audioWorklet.addModule(this.resolveUrl('audio-worklet-processor.js'));
+      // 坑：await 之后必须核对 audioCtx 是否仍是自己。await 期间可能已有更新的一次初始化
+      // 接管；继续往下就会在"已不是当前"的 ctx 上建节点，而旧 ctx 无人 close。
+      if (this.audioCtx !== ctx) { ctx.close().catch(() => {}); return; }
 
-    const node = new AudioWorkletNode(ctx, 'audio-buffer', {
-      processorOptions: { pushMs: this.pushMs },
-    });
-    this.workletNode = node;
-    source.connect(node);
-    // 坑：AudioWorkletNode 在"只有上游连接、自身不接下游"时 process() 是否仍被渲染图拉取，
-    // 依赖实现与版本细节。用 gain=0 桥接到 destination：链路保持活跃且完全静音。
-    const muteGain = ctx.createGain();
-    muteGain.gain.value = 0;
-    node.connect(muteGain);
-    muteGain.connect(ctx.destination);
+      const node = new AudioWorkletNode(ctx, 'audio-buffer', {
+        processorOptions: { pushMs: this.pushMs },
+      });
+      this.workletNode = node;
+      source.connect(node);
+      // 坑：AudioWorkletNode 在"只有上游连接、自身不接下游"时 process() 是否仍被渲染图拉取，
+      // 依赖实现与版本细节。用 gain=0 桥接到 destination：链路保持活跃且完全静音。
+      const muteGain = ctx.createGain();
+      muteGain.gain.value = 0;
+      node.connect(muteGain);
+      muteGain.connect(ctx.destination);
 
-    // 坑：文档冷启动时可能没有用户激活，AudioContext 会以 suspended 启动；此时渲染图不推进、
-    // worklet 永不回包 —— "无音频、无字幕、无报错，界面停在运行中"。运行中被系统挂起
-    // （休眠、音频设备切换）是同一类故障，所以 statechange 一并监听。
-    let everRunning = false;
-    ctx.onstatechange = () => {
-      if (this.audioCtx !== ctx) return;
-      this.log('AudioContext 状态: ' + ctx.state);
-      if (ctx.state === 'running') { everRunning = true; return; }
-      if (everRunning) {
-        everRunning = false;
-        this.sink.toPanel({ type: 'ERROR', message: `音频输出被系统挂起（${ctx.state}），识别已停止` });
-      }
-    };
-    if (ctx.state !== 'running') {
-      try { await ctx.resume(); } catch (e) { this.log('AudioContext resume 失败: ' + e); }
-    }
-    if (this.audioCtx !== ctx) { ctx.close().catch(() => {}); return; }
-    if (ctx.state !== 'running') {
-      this.log('AudioContext 未能进入 running: ' + ctx.state);
-      this.sink.toPanel({ type: 'ERROR', message: `音频输出未启动（AudioContext ${ctx.state}），请重新开始识别` });
-      return;
-    }
-
-    node.port.onmessage = (e: MessageEvent) => {
-      // 坑：旧采集链的迟到回包必须丢弃，否则被接管后旧 worklet 仍会把音频喂给当前
-      // pipeline（两份音频交错），表现为识别结果抖动/串音。
-      if (this.audioCtx !== ctx) return;
-      if (e.data && e.data.audio) {
-        const buf = new Float32Array(e.data.audio);
-        if (buf.length > 0) {
-          this.recordLevel(buf);
-          // 坑：采样率取本地 ctx 而不是类字段!——后者在停机/接管后为 null，
-          // 会在迟到回包里抛未捕获 TypeError。
-          const sr = e.data.sampleRate || ctx.sampleRate;
-          const t0 = performance.now();
-          this.pipeline?.feedAudio(sr === 16000 ? buf : resample(buf, sr, 16000));
-          // 口径随出块模式切换（见 scheduleFlush 的注释）：
-          //   pull：回包由我们发的 flush 触发，RTT 有意义（t0 - lastFlushSentAt）。
-          //   push：回包由音频线程自己发出，与任何一次 flush 都没有因果关系，
-          //         那个差值只会是"距上次 flush 的陈旧时间"，数值系统性失真——
-          //         所以 push 下只统计本块的同步处理耗时。
-          const rtt = this.pushMs > 0 || this.lastFlushSentAt <= 0
-            ? 0
-            : Math.max(0, t0 - this.lastFlushSentAt);
-          this.recordLatency(rtt, performance.now() - t0);
-        }
-      }
-    };
-
-    // 只在 pull 模式下跑 flush 定时器链。push 模式下 worklet 自己出块，这条链纯属多余，
-    // 而且它写下的 lastFlushSentAt 会让延迟指示显示出虚假的 RTT（见上面的口径说明）。
-    if (this.pushMs > 0) return;
-
-    const scheduleFlush = () => {
-      this.flushTimer = setTimeout(() => {
-        // 坑：本定时器链必须能自杀。stopAudio() 会 clearTimeout 停掉当前链，但若期间已有
-        // 更新的一次初始化接管（audioCtx 换人），这条旧链会被自己重新续上，导致两个 60ms
-        // 循环向同一节点重复发 flush（音频被切成碎片块）。每轮先核对代次再续。
+      // 坑：文档冷启动时可能没有用户激活，AudioContext 会以 suspended 启动；此时渲染图不推进、
+      // worklet 永不回包 —— "无音频、无字幕、无报错，界面停在运行中"。运行中被系统挂起
+      // （休眠、音频设备切换）是同一类故障，所以 statechange 一并监听。
+      let everRunning = false;
+      ctx.onstatechange = () => {
         if (this.audioCtx !== ctx) return;
-        this.lastFlushSentAt = performance.now();
-        node.port.postMessage('flush');
-        scheduleFlush();
-      }, 60);
-    };
-    scheduleFlush();
+        this.log('AudioContext 状态: ' + ctx.state);
+        if (ctx.state === 'running') { everRunning = true; return; }
+        if (everRunning) {
+          everRunning = false;
+          this.sink.toPanel({ type: 'ERROR', message: `音频输出被系统挂起（${ctx.state}），识别已停止` });
+        }
+      };
+      if (ctx.state !== 'running') {
+        try { await ctx.resume(); } catch (e) { this.log('AudioContext resume 失败: ' + e); }
+      }
+      if (this.audioCtx !== ctx) { ctx.close().catch(() => {}); return; }
+      if (ctx.state !== 'running') {
+        this.log('AudioContext 未能进入 running: ' + ctx.state);
+        this.sink.toPanel({ type: 'ERROR', message: `音频输出未启动（AudioContext ${ctx.state}），请重新开始识别` });
+        return;
+      }
+
+      node.port.onmessage = (e: MessageEvent) => {
+        // 坑：旧采集链的迟到回包必须丢弃，否则被接管后旧 worklet 仍会把音频喂给当前
+        // pipeline（两份音频交错），表现为识别结果抖动/串音。
+        if (this.audioCtx !== ctx) return;
+        if (e.data && e.data.audio) {
+          const buf = new Float32Array(e.data.audio);
+          if (buf.length > 0) {
+            this.recordLevel(buf);
+            // 坑：采样率取本地 ctx 而不是类字段!——后者在停机/接管后为 null，
+            // 会在迟到回包里抛未捕获 TypeError。
+            const sr = e.data.sampleRate || ctx.sampleRate;
+            const t0 = performance.now();
+            this.pipeline?.feedAudio(sr === 16000 ? buf : resample(buf, sr, 16000));
+            // 口径随出块模式切换（见 scheduleFlush 的注释）：
+            //   pull：回包由我们发的 flush 触发，RTT 有意义（t0 - lastFlushSentAt）。
+            //   push：回包由音频线程自己发出，与任何一次 flush 都没有因果关系，
+            //         那个差值只会是"距上次 flush 的陈旧时间"，数值系统性失真——
+            //         所以 push 下只统计本块的同步处理耗时。
+            const rtt = this.pushMs > 0 || this.lastFlushSentAt <= 0
+              ? 0
+              : Math.max(0, t0 - this.lastFlushSentAt);
+            this.recordLatency(rtt, performance.now() - t0);
+          }
+        }
+      };
+
+      // 只在 pull 模式下跑 flush 定时器链。push 模式下 worklet 自己出块，这条链纯属多余，
+      // 而且它写下的 lastFlushSentAt 会让延迟指示显示出虚假的 RTT（见上面的口径说明）。
+      if (this.pushMs > 0) return;
+
+      const scheduleFlush = () => {
+        this.flushTimer = setTimeout(() => {
+          // 坑：本定时器链必须能自杀。stopAudio() 会 clearTimeout 停掉当前链，但若期间已有
+          // 更新的一次初始化接管（audioCtx 换人），这条旧链会被自己重新续上，导致两个 60ms
+          // 循环向同一节点重复发 flush（音频被切成碎片块）。每轮先核对代次再续。
+          if (this.audioCtx !== ctx) return;
+          this.lastFlushSentAt = performance.now();
+          node.port.postMessage('flush');
+          scheduleFlush();
+        }, 60);
+      };
+      scheduleFlush();
+    } catch (e) {
+      ctx.close().catch(() => {});
+      if (this.audioCtx === ctx) this.audioCtx = null;
+      throw e;   // 让调用方按既有逻辑降级到 ScriptProcessor
+    }
   }
 
   private startFallbackCapture(stream: MediaStream) {
@@ -1687,29 +1731,37 @@ export class AsrEngine {
     // 但源节点是否真的重采样没有保证（静默无声）。下面本来就按 ctx.sampleRate 重采样到 16k。
     const ctx = new AudioContext();
     this.audioCtx = ctx;
-    const source = ctx.createMediaStreamSource(stream);
-    const node = ctx.createScriptProcessor(16384, 1, 1);
-    node.onaudioprocess = (e) => {
-      const buf = new Float32Array(e.inputBuffer.getChannelData(0));
-      this.recordLevel(buf);
-      const t0 = performance.now();
-      this.pipeline?.feedAudio(ctx.sampleRate === 16000 ? buf : resample(buf, ctx.sampleRate, 16000));
-      this.recordLatency(0, performance.now() - t0);
-    };
-    source.connect(node);
-    // 坑：ScriptProcessorNode 只有被下游拉取时才会驱动；但绝不能直连 destination——
-    // 宿主页/回放端已在播放该流，直连会造成声音双重播放。经 gain=0 桥接：活跃且静音。
-    const muteGain = ctx.createGain();
-    muteGain.gain.value = 0;
-    node.connect(muteGain);
-    muteGain.connect(ctx.destination);
-    ctx.resume().catch(() => {});
-    this.fallbackCleanup = () => {
-      node.disconnect();
-      muteGain.disconnect();
-      source.disconnect();
+    // E11：与 E1 同源 —— 建图阶段（createMediaStreamSource / createScriptProcessor）抛错时
+    // 这个 ctx 也没人关，而它已挂在 this.audioCtx 上；泄漏几个就会撞上 Chrome 的上下文上限。
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      const node = ctx.createScriptProcessor(16384, 1, 1);
+      node.onaudioprocess = (e) => {
+        const buf = new Float32Array(e.inputBuffer.getChannelData(0));
+        this.recordLevel(buf);
+        const t0 = performance.now();
+        this.pipeline?.feedAudio(ctx.sampleRate === 16000 ? buf : resample(buf, ctx.sampleRate, 16000));
+        this.recordLatency(0, performance.now() - t0);
+      };
+      source.connect(node);
+      // 坑：ScriptProcessorNode 只有被下游拉取时才会驱动；但绝不能直连 destination——
+      // 宿主页/回放端已在播放该流，直连会造成声音双重播放。经 gain=0 桥接：活跃且静音。
+      const muteGain = ctx.createGain();
+      muteGain.gain.value = 0;
+      node.connect(muteGain);
+      muteGain.connect(ctx.destination);
+      ctx.resume().catch(() => {});
+      this.fallbackCleanup = () => {
+        node.disconnect();
+        muteGain.disconnect();
+        source.disconnect();
+        ctx.close().catch(() => {});
+      };
+    } catch (e) {
       ctx.close().catch(() => {});
-    };
+      if (this.audioCtx === ctx) this.audioCtx = null;
+      throw e;
+    }
   }
 
   // ================= 消息 / wasm =================
@@ -1738,9 +1790,12 @@ export class AsrEngine {
     // 坑：: # @ 是 sherpa 热词保留语法前缀，@ 会 std::stof 抛异常导致 recognizer 创建崩溃
     // （C++ std::invalid_argument 以裸指针形式透出），这里直接丢弃这类 token。
     if (Array.isArray(msg.hotwords) && msg.hotwords.length) {
+      // E4：元素类型不能信任（偏好被手工编辑/旧版本写入/宿主 bug 都可能塞进数字或 null，
+      // 直接 .trim() 会抛 TypeError → 整场启动失败并报"Pipeline启动失败"，用户根本猜不到
+      // 是热词里的一个坏值）。统一 String(...) 后再过滤。
       const buf = msg.hotwords
-        .filter((w) => !!w.trim() && !/^[:#@]/.test(w.trim()))
-        .map((w) => w.trim())
+        .map((w: unknown) => String(w ?? '').trim())
+        .filter((w: string) => !!w && !/^[:#@]/.test(w))
         .join(' ');
       if (buf) {
         recCfg.decodingMethod = 'modified_beam_search';
@@ -1786,12 +1841,15 @@ export class AsrEngine {
   // 坑：preload.js 只在 onRuntimeInitialized 成功时置 __wasmReady，失败时没有任何信号，
   // 所以这里只能靠超时兜底。超时即认定 WASM 初始化失败，抛错走 INIT 的异常通道；
   // 否则轮询永不退出，会话永远停在"等待识别"且无任何错误上报。
-  private async waitForWasm(): Promise<void> {
+  private async waitForWasm(epoch: number): Promise<void> {
     await this.ensureScripts();
     if ((window as any).__wasmReady) return;
     this.log('等待 WASM 加载...');
     const deadline = Date.now() + 30_000;
     while (!(window as any).__wasmReady) {
+      // E5：会话已被 STOP/新 INIT 作废就立刻返回（调用方紧接着就有代次校验会安全收尾），
+      // 别再空转最多 30 秒、白占定时器与 CPU。
+      if (epoch !== this.sessionEpoch) return;
       if (Date.now() > deadline) {
         throw new Error('WASM 初始化超时（30s），模型可能加载失败');
       }

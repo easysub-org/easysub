@@ -953,3 +953,63 @@ test('A26：看门狗只放弃它自己那条任务（seq 不匹配时不误杀�
   assert.equal(engine.transGen, genBefore, '也不能递增代次（否则会作废这条任务的回包）');
   assert.equal(engine.transQueue.some((j) => j.seq === 8), false, '不应把 seq=8 重投进队列');
 });
+
+// ================= E3/E7/E9：恢复容量、关翻译收尾、backlog 重试预算 =================
+test('E3：recoverGaveUp 超容量时保留剩余记号（不再一次性清空）', (t) => {
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  // 占住在途槽：让本次恢复只入队、不被立刻泵走（断言更直观）
+  engine.inFlight = { kind: 'stream', seq: 999, text: 'busy', origin: 'stream' };
+  const MAX = AsrEngine.BACKLOG_MAX;
+  const total = MAX + 4;
+  for (let i = 1; i <= total; i++) {
+    engine.gaveUpFinalBySeq.add(i);
+    engine.gaveUpTextBySeq.set(i, 'line ' + i);
+  }
+
+  engine.recoverGaveUp();
+
+  assert.equal(engine.transQueue.filter((j) => j.kind === 'backlog').length, MAX,
+    '一次最多补投 BACKLOG_MAX 条');
+  assert.equal(engine.gaveUpFinalBySeq.has(1), false, '已补投的记号要删掉');
+  assert.equal(engine.gaveUpFinalBySeq.size, total - MAX,
+    '超额的那些必须**保留**记号（旧实现先 clear() → 这些句子永久丢失）');
+  assert.equal(engine.gaveUpFinalBySeq.has(total), true, '未处理的（seq 最大）保留到下一轮');
+
+  // 第二轮（容量腾出后）能把剩下的补完
+  engine.inFlight = null;
+  engine.transQueue.length = 0;
+  engine.recoverGaveUp();
+  assert.equal(engine.gaveUpFinalBySeq.size, 0, '第二轮把剩下的补完');
+  assert.ok(engine.transQueue.some((j) => j.seq === total && j.kind === 'backlog'));
+});
+
+test('E7：关闭实时翻译时收掉看门狗与进行中的测试', (t) => {
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.transQueue.push({ kind: 'final', seq: 1, text: 'hello', at: Date.now() });
+  engine.pumpTranslate();
+  assert.ok(engine.translateWatchdog, '前提：在途任务已挂上 75s 看门狗');
+  const seen = [];
+  engine.translateTestResolver = (r) => seen.push(r);   // 模拟"测试翻译"进行中
+
+  engine.setTranslationLive(false, 'auto', 'stream');
+
+  assert.equal(engine.translateWatchdog, null, '看门狗必须收掉（否则 75s 后空转）');
+  assert.equal(seen.length, 1, '进行中的测试必须被结算（面板不必等 70s 超时）');
+  assert.equal(seen[0].ok, false);
+});
+
+test('E9：更新既有 backlog 的文本时重置重试次数', (t) => {
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.inFlight = { kind: 'stream', seq: 999, text: 'busy', origin: 'stream' };
+  engine.transQueue.push({ kind: 'backlog', seq: 5, text: 'Old text', at: Date.now(), attempts: 7 });
+
+  engine.translateBacklog(5, 'new text');
+
+  const job = engine.transQueue.find((j) => j.seq === 5 && j.kind === 'backlog');
+  assert.equal(job.text, 'New text', '文本要更新');
+  assert.equal(job.attempts, undefined, '重试次数要重置（新文本 = 新的重试预算）');
+  assert.equal(engine.transQueue.length, 1, '不能因此多出一条 backlog');
+});
