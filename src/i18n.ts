@@ -346,6 +346,12 @@ const strings: Record<string, Record<string, string>> = {
     compatVerdictGood: '完全兼容，所有功能均可用。',
     compatVerdictMid: '基本兼容，部分功能可能受限。',
     compatVerdictBad: '与当前浏览器不兼容，强烈建议更换。',
+    // 环境型 blocker（跨源隔离 / offscreen 缺失）失败：不是浏览器问题，换浏览器没用
+    compatVerdictEnv: '运行环境不满足必需条件，识别无法启动（这不是浏览器问题）。',
+    compatEnvFixWeb: '这是站点的部署/托管配置问题：服务器需下发 COOP/COEP 响应头，或让随包的 coi-serviceworker.js 生效（详见运行日志与页面顶部说明）。换浏览器不会解决。',
+    compatEnvFixExt: '这是当前平台的扩展能力限制（见上方未通过项），换浏览器不会解决；请按提示改用可用的音源或设备。',
+    // iOS：扩展装不了、网页版只能麦克风（EdgiOS/CriOS/FxiOS 与 Safari 结论一致）
+    compatIosNote: 'iOS/iPadOS 不支持浏览器扩展；网页版在 iOS 上只能用「麦克风」（系统/标签页音频采集不可用）。',
     compatGroupBlocker: '必须',
     compatGroupImportant: '重要',
     compatGroupAdvice: '建议',
@@ -675,6 +681,12 @@ const strings: Record<string, Record<string, string>> = {
     compatVerdictGood: 'Fully compatible — all features available.',
     compatVerdictMid: 'Mostly compatible — some features may be limited.',
     compatVerdictBad: 'Not compatible with this browser. Please switch browsers.',
+    // Environment-type blocker (cross-origin isolation / missing offscreen): not a browser problem
+    compatVerdictEnv: 'Required environment checks failed — recognition cannot start (this is not a browser issue).',
+    compatEnvFixWeb: 'This is a hosting configuration problem: the server must send COOP/COEP headers, or the bundled coi-serviceworker.js must take effect (see the log and the note at the top of the page). Switching browsers will not help.',
+    compatEnvFixExt: 'This is a capability limit of the current platform (see the failed item above); switching browsers will not help. Use an audio source/device that is available as described.',
+    // iOS: no extensions; the web version can only use the microphone (EdgiOS/CriOS/FxiOS behave like Safari)
+    compatIosNote: 'Browser extensions are not available on iOS/iPadOS; the Web version on iOS can only use the microphone (system/tab audio capture is unavailable).',
     compatGroupBlocker: 'Required',
     compatGroupImportant: 'Important',
     compatGroupAdvice: 'Advisory',

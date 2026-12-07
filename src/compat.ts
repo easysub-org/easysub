@@ -44,13 +44,39 @@ const PROBE_PATH = 'wasm/sherpa-onnx-wasm-main-asr.js';
 // 90 是本项目实际依赖能力的保守合拢线。版本未知（解析失败）不扣分。
 const MIN_MAJOR = 90;
 
-function detectBrowser(): { name: string; family: CompatReport['family']; major: number } {
+/**
+ * 是否为 iOS/iPadOS（含"伪装成桌面 Safari"的 iPad：Macintosh UA + 多点触控）。
+ *
+ * 为什么单独判：iOS 上**所有**浏览器都是 WebKit —— 扩展装不了，网页版也没有
+ * getDisplayMedia（系统/标签页音频采集不可用），只能麦克风。所以 UA 分档必须把
+ * EdgiOS/CriOS/FxiOS 与 Safari 一视同仁（family=safari），否则同一台 iPhone 会因为
+ * "装的是哪个浏览器"得到完全不同的结论（EdgiOS 曾落到受支持的 edge 档）。
+ */
+export function isIosLike(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /iPhone|iPad|iPod/i.test(ua)
+    || ((navigator as any).maxTouchPoints > 1 && /Macintosh/i.test(ua));
+}
+
+export function detectBrowser(): { name: string; family: CompatReport['family']; major: number } {
   const ua = navigator.userAgent || '';
   // UA-CH 品牌列表比 UA 字符串可靠（UA 冻结后 Chrome/Edge 的 UA 区分度下降），优先用
   const brands: Array<{ brand: string; version: string }> | undefined =
     (navigator as any).userAgentData?.brands;
   const hasBrand = (re: RegExp) => !!brands?.some(b => re.test(b.brand));
-  const edgeM = ua.match(/Edg(?:e|A|iOS)?\/(\d+)/);
+  // iOS 先拦：名字按用户真实装的浏览器给（认得出），家族一律 safari（能力与 Safari 完全一致）
+  if (isIosLike()) {
+    const name = /EdgiOS\//i.test(ua) ? 'Microsoft Edge (iOS)'
+      : /CriOS\//i.test(ua) ? 'Chrome (iOS)'
+      : /FxiOS\//i.test(ua) ? 'Firefox (iOS)'
+      : 'Safari';
+    const major = Number(ua.match(/(?:EdgiOS|CriOS|FxiOS)\/(\d+)/)?.[1]
+      ?? ua.match(/Version\/(\d+)/)?.[1] ?? 0);
+    return { name, family: 'safari', major };
+  }
+  // 桌面的 Edg/ 与安卓的 EdgA/；EdgiOS 已在上面处理掉，这里不再接受 iOS 变体
+  const edgeM = ua.match(/Edg(?:e|A)?\/(\d+)/);
   if (edgeM || hasBrand(/Microsoft Edge/i)) {
     const major = Number(edgeM?.[1] ?? brands?.find(b => /Microsoft Edge/i.test(b.brand))?.version ?? 0);
     return { name: 'Microsoft Edge', family: 'edge', major };
@@ -147,8 +173,48 @@ function scoreReport(family: CompatReport['family'], checks: CompatCheck[]): num
   return Math.max(0, Math.min(cap, score));
 }
 
+/**
+ * 结论行与"下载推荐"的口径（纯函数，便于单测）。
+ *
+ * 坑（PC1）：以前两者**只看分数**。`Isolated` / `Offscreen` 这类 blocker 失败时分数是 0，
+ * 而用户可能就坐在受支持的 Chrome/Edge 上（真实原因是站点没下发 COOP/COEP，或扩展平台
+ * 缺 offscreen）——于是弹窗说"与当前浏览器不兼容，强烈建议更换"，还给出一排 Chrome/Edge
+ * 下载按钮，把人引向完全无效的修法（换浏览器 / 装浏览器解决不了环境问题）。
+ *
+ * 这里把"环境型 blocker"单独摘出来：
+ *   · uaOk && envBlocked → 用环境类结论（compatVerdictEnv），并**隐藏**浏览器下载推荐；
+ *   · iOS → 任何浏览器都没用（扩展装不了、网页版只能麦克风），同样不给下载推荐。
+ */
+export function compatOutcome(
+  report: { uaOk: boolean; score: number; checks: Array<{ id: string; level: CheckLevel; ok: boolean }> },
+  ios: boolean,
+): { envBlocked: boolean; verdictKey: string; showDownload: boolean } {
+  const envBlocked = report.checks.some((c) => c.level === 'blocker' && !c.ok && c.id !== 'Browser');
+  const verdictKey = report.uaOk && envBlocked ? 'compatVerdictEnv'
+    : report.score >= 90 ? 'compatVerdictGood'
+    : report.score >= 60 ? 'compatVerdictMid' : 'compatVerdictBad';
+  const showDownload = report.uaOk ? (report.score < 90 && !envBlocked) : !ios;
+  return { envBlocked, verdictKey, showDownload };
+}
+
 export function initCompatCheck(): void {
   void runCompatCheck();
+}
+
+/**
+ * 记忆命中后要复核的硬条件（纯同步、零网络）。
+ *
+ * 坑（PC2）：SEEN_KEY 只存 UA。用户点过「知道了」之后环境退化了（换托管、coi-serviceworker
+ * 失效、扩展平台缺 offscreen），UA 没变 → 直接 return，本该弹的 0 分 blocker 结论再也
+ * 不出现，用户只剩 #webNote 一行说明。这里只复核"会改变结论"的同步 blocker，
+ * "正常情况跳过 HEAD 探测"的优化仍然成立（不发起任何请求）。
+ */
+export function blockerEnvBroken(): boolean {
+  if (IS_EXTENSION) {
+    const c: any = typeof chrome !== 'undefined' ? chrome : undefined;
+    return typeof c?.offscreen?.createDocument !== 'function';
+  }
+  return !window.crossOriginIsolated;
 }
 
 async function runCompatCheck(): Promise<void> {
@@ -158,7 +224,8 @@ async function runCompatCheck(): Promise<void> {
   // 且按 UA 记忆再也不弹。读取提前到探测之前，命中记忆连 HEAD 请求都省掉。
   try {
     const seen = (await storage.get(SEEN_KEY))[SEEN_KEY];
-    if (seen === navigator.userAgent) return;
+    // 记忆命中也要复核环境型 blocker：环境退化时必须继续弹（见 blockerEnvBroken 的注释）
+    if (seen === navigator.userAgent && !blockerEnvBroken()) return;
   } catch { /* 存储异常：照常提示 */ }
   showCompatModal(await detectCompat());
 }
@@ -179,11 +246,10 @@ async function detectCompat(): Promise<CompatReport> {
   };
 }
 
-// 最近一次检测结果 + 当前语言：语言切换时（面板 applyLang 回调 __easysubCompatRefresh）
-// 用它们原地重渲染弹窗文案。弹窗是"首次启动"场景，遮罩挡住了面板的 btnLang，
+// 最近一次检测结果：语言切换时（面板 applyLang 回调 __easysubCompatRefresh）
+// 用它原地重渲染弹窗文案。弹窗是"首次启动"场景，遮罩挡住了面板的 btnLang，
 // 所以弹窗内自带语言按钮（委托给面板的 btnLang 走同一套 setLang+applyLang）。
 let lastReport: CompatReport | null = null;
-let compatLang = 'zh_CN';
 
 function fillCompatModal(report: CompatReport, lang: string): void {
   const modal = document.getElementById('compatModal');
@@ -197,22 +263,30 @@ function fillCompatModal(report: CompatReport, lang: string): void {
   // 语言切换按钮：文案显示"可切换到的另一种语言"（与面板 btnLang 同一约定）
   const langBtn = document.getElementById('compatLang') as HTMLButtonElement | null;
   if (langBtn) langBtn.textContent = tSync(lang, 'langSwitch');
-  // 结论行：检测到的浏览器 + 三档结论
-  const verdictKey = report.score >= 90 ? 'compatVerdictGood'
-    : report.score >= 60 ? 'compatVerdictMid' : 'compatVerdictBad';
-  document.getElementById('compatVerdict')!.textContent =
+  // 结论行：检测到的浏览器 + 三档结论。口径统一由 compatOutcome 决定（PC1）：
+  // 环境型 blocker / iOS 不能按"浏览器不兼容"来讲，也不能给浏览器下载推荐。
+  const ios = isIosLike();
+  const { envBlocked, verdictKey, showDownload } = compatOutcome(report, ios);
+  const verdictEl = document.getElementById('compatVerdict')!;
+  verdictEl.textContent =
     tSync(lang, 'compatDetected').replace('{name}', report.browser) + ' ' + tSync(lang, verdictKey);
+  // 环境型 blocker：换浏览器没用，必须说清"该怎么修环境"
+  if (report.uaOk && envBlocked) {
+    verdictEl.textContent += '\n' + tSync(lang, IS_EXTENSION ? 'compatEnvFixExt' : 'compatEnvFixWeb');
+  }
+  // iOS：扩展装不了、网页版只能麦克风（PC3：三种浏览器结论一致后仍要解释"为什么"）
+  if (ios) verdictEl.textContent += '\n' + tSync(lang, 'compatIosNote');
   // 移动端/受限扩展平台的专门说明（用户实测反馈：手机版 Edge 装得上扩展，但点开始拿不到
   // 标签页音频 —— 必须在这里讲清"为什么"与"怎么办"，否则只剩一脸问号）。
   // 只在**真正不可用**时出现：Offscreen 缺失（任何音源都跑不起来），或移动端且连 page 音源都没有。
   // （手机上 page 可用时不再弹这段说明 —— 否则明明能用的功能被说成"不支持"，用户会困惑。）
-  const pageOk = report.checks.some((c) => c.id === 'TabCap' && c.ok)
-    || (HAS_PAGE_SOURCE && report.checks.some((c) => c.id === 'TabCap'));
+  // 注：`TabCap.ok` 本身就等于 `tabCapture || HAS_PAGE_SOURCE`（见 buildChecks），
+  // 所以只看它一项即可（PC8：以前多写的 `HAS_PAGE_SOURCE && ...` 或项恒被第一项覆盖，是死逻辑）。
+  const pageOk = report.checks.some((c) => c.id === 'TabCap' && c.ok);
   const mobileFail = report.checks.some((c) => c.id === 'Offscreen' && !c.ok)
     || (report.checks.some((c) => c.id === 'Mobile' && !c.ok) && !pageOk);
   if (mobileFail) {
-    const el = document.getElementById('compatVerdict')!;
-    el.textContent += '\n' + tSync(lang, 'compatMobileNote');
+    verdictEl.textContent += '\n' + tSync(lang, 'compatMobileNote');
   }
   // 检查明细：按 必须/重要/建议 分组；通过=✓（绿），重要/必须失败=✗（红），建议失败=!（琥珀）
   // 坑：checks 的构造顺序里 blocker/important/advice 是交错的（Offscreen 在 important 后，
@@ -243,9 +317,10 @@ function fillCompatModal(report: CompatReport, lang: string): void {
     list.appendChild(row);
   }
   // 不达标才给下载推荐。Chrome 给中国站与国际站两个官方链接（google.cn 对部分
-  // 地区/网络不可达，google.com 同理——两个都摆出来让用户按自己网络挑能打开的）
+  // 地区/网络不可达，google.com 同理——两个都摆出来让用户按自己网络挑能打开的）。
+  // 口径见 compatOutcome（PC1/PC3）：环境型 blocker 与 iOS 一律不给"换浏览器"建议。
   const dl = document.getElementById('compatDl')!;
-  if (!report.uaOk || report.score < 90) {
+  if (showDownload) {
     (document.getElementById('compatDlChromeCn') as HTMLAnchorElement).href =
       'https://www.google.cn/chrome/';
     document.getElementById('compatDlChromeCn')!.textContent = tSync(lang, 'compatDlChromeCn');
@@ -282,7 +357,6 @@ function showCompatModal(report: CompatReport): void {
   if (!modal) return; // 模板缺失（极端）：静默跳过，兼容性提示不能阻塞面板
   lastReport = report;
   void getLang().then((lang) => {
-    compatLang = lang;
     fillCompatModal(report, lang);
     // 弹窗内语言切换 → 委托面板的 btnLang（它做 setLang + applyLang），
     // applyLang 末尾的 __easysubCompatRefresh 钩子会把本弹窗文案原地刷新
@@ -305,11 +379,13 @@ function showCompatModal(report: CompatReport): void {
 
 // 面板 applyLang 末尾回调：任何语言切换（弹窗内按钮 / 面板按钮 / 其它入口）都让
 // 打开中的检测弹窗原地换文案。弹窗没开或尚无检测结果时是空操作。
-(window as any).__easysubCompatRefresh = (lang: string) => {
-  compatLang = lang;
-  const modal = document.getElementById('compatModal');
-  if (modal && !modal.hidden && lastReport) fillCompatModal(lastReport, lang);
-};
+// （`typeof window` 守卫：本模块的纯函数要给 node --test 直接 import，那里没有 window。）
+if (typeof window !== 'undefined') {
+  (window as any).__easysubCompatRefresh = (lang: string) => {
+    const modal = document.getElementById('compatModal');
+    if (modal && !modal.hidden && lastReport) fillCompatModal(lastReport, lang);
+  };
+}
 
 let compatEscBound = false;
 let compatLangBound = false;

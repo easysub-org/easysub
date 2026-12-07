@@ -1,11 +1,10 @@
-// 消息总线的回归测试（Web 路径；扩展路径用假 chrome 模拟）。
+// 消息总线的回归测试（Web 路径；扩展侧只验证"不该再挂监听器"的契约）。
 //
-// 背景（本轮复审抓到的 bug）：
-// `onHostMessage` 在扩展分支只写了 `if (handler(msg) === true) return true;`。
-// 但宿主 handler 是允许返回 **Promise** 的（web/host.ts 的 GET_STATUS 就是异步回源 storage），
-// 而 Promise 既 !== true、也不会自动把结果送回去 —— 于是 MV3 里这条应答通道被**静默丢弃**：
-// 面板 await sendToHost({type:'GET_STATUS'}) 永远拿到 undefined，且没有任何报错。
-// 这组用例把三种返回形态的契约钉死：Promise / 同步值 / undefined。
+// 历史背景：`onHostMessage` 曾经有一个扩展分支（注册 chrome.runtime.onMessage 并当场应答，
+// 559a4be 还为它补过 Promise 应答）。但它的唯一调用方是 web/host.ts（只打进 dist-web），
+// 那条分支是死代码；真被扩展侧复用还会和 background 自己的监听器**双重 sendResponse**
+// （Chrome 只采纳第一个，谁应答取决于注册顺序，极难排查）。PC7 起该分支已删除：
+// `onHostMessage` 只把 handler 放进 Web 侧的 hostListeners，扩展用 background 的 onMessage。
 //
 // 注意：`IS_EXTENSION` 是模块加载时求值的常量，所以模拟扩展必须先装好假 chrome 再 **动态 import**。
 // 又因为 `npm test` 用了 `--test-isolation=none`（所有测试文件共享一个进程、一个模块缓存），
@@ -30,8 +29,6 @@ function installFakeChrome() {
   return listeners;
 }
 
-const flush = () => new Promise((r) => setTimeout(r, 0));
-
 let chromeListeners;
 let platform;
 
@@ -47,67 +44,29 @@ test('前置：模拟环境确实被判成扩展（否则后面的用例测的�
   assert.equal(platform.IS_EXTENSION, true);
 });
 
-test('handler 返回 Promise → 监听器返回 true 保持通道打开，落地后才 sendResponse', async () => {
+// PC7：扩展分支已删除。`onHostMessage` 的唯一调用方是 web/host.ts（只进 dist-web），
+// 扩展侧再挂一个 chrome.runtime.onMessage 会与 background 自己的监听器双重 sendResponse。
+test('PC7 契约：扩展实例里 onHostMessage 不再往 chrome.runtime 注册监听器（仅 Web 宿主用）', () => {
   const before = chromeListeners.length;
-  platform.onHostMessage(async (msg) => {
-    if (msg?.type !== 'GET_STATUS_ASYNC') return undefined;
-    await flush();                       // 模拟回源 storage
-    return { ok: true, running: true };
-  });
-  assert.equal(chromeListeners.length, before + 1, '应当新注册了一个 onMessage 监听器');
-
-  const listener = chromeListeners[chromeListeners.length - 1];
-  const responses = [];
-  const keepAlive = listener({ type: 'GET_STATUS_ASYNC' }, {}, (v) => responses.push(v));
-
-  // 关键断言 1：Promise 分支必须立刻返回 true（MV3 靠它保持应答通道）
-  assert.equal(keepAlive, true, 'handler 返回 Promise 时必须 return true，否则通道被关、应答丢失');
-  // 关键断言 2：同步阶段还不能有应答（说明确实是异步送回去的）
-  assert.deepEqual(responses, [], 'Promise 未落地前不应 sendResponse');
-
-  await flush();
-  await flush();
-  assert.deepEqual(responses, [{ ok: true, running: true }], 'Promise 落地后必须把值送回去');
+  const ret = platform.onHostMessage(() => 'extension-must-not-answer-here');
+  assert.equal(ret, undefined);
+  assert.equal(chromeListeners.length, before,
+    '扩展侧只应有 background 自己的 onMessage；再挂一个会导致双重 sendResponse（谁应答不可预期）');
 });
 
-test('handler 返回同步值 → 直接作为应答，不必返回 true', () => {
-  const before = chromeListeners.length;
-  platform.onHostMessage((msg) => (msg?.type === 'SYNC' ? 'pong' : undefined));
-  const listener = chromeListeners[chromeListeners.length - 1] ?? chromeListeners[before];
-  const responses = [];
-  const ret = listener({ type: 'SYNC' }, {}, (v) => responses.push(v));
-  assert.deepEqual(responses, ['pong']);
-  assert.notEqual(ret, true, '同步应答不需要保持通道，返回 true 会让消息通道空等');
-});
-
-test('handler 返回 undefined → 不认这条消息，不 sendResponse，也不占住通道', () => {
-  platform.onHostMessage(() => undefined);
-  const listener = chromeListeners[chromeListeners.length - 1];
-  const responses = [];
-  const ret = listener({ type: 'NOT_MINE' }, {}, (v) => responses.push(v));
-  assert.equal(ret, undefined, '返回 undefined 才能让后面的监听器接手这条消息');
-  assert.deepEqual(responses, []);
-});
-
-test('handler 抛错 → 不崩、不占通道（记日志后返回 undefined）', () => {
-  platform.onHostMessage(() => { throw new Error('boom'); });
-  const listener = chromeListeners[chromeListeners.length - 1];
-  const responses = [];
-  let ret;
-  assert.doesNotThrow(() => { ret = listener({ type: 'THROW' }, {}, (v) => responses.push(v)); });
-  assert.equal(ret, undefined, '同步抛错应降级成"不认这条消息"，而不是让异常冒到 MV3 消息循环里');
-  assert.deepEqual(responses, []);
-});
-
-test('handler 返回 rejected Promise → 通道仍要被妥善收尾（送出 undefined，而不是挂着）', async () => {
-  platform.onHostMessage(async () => { throw new Error('async boom'); });
-  const listener = chromeListeners[chromeListeners.length - 1];
-  const responses = [];
-  const keepAlive = listener({ type: 'ASYNC_THROW' }, {}, (v) => responses.push(v));
-  assert.equal(keepAlive, true, '拒绝也要 return true —— 否则调用方拿不到任何回包，只能干等超时');
-  await flush();
-  await flush();
-  assert.deepEqual(responses, [undefined], '失败应收尾成 undefined 回包，别让面板一直 await');
+test('PC7 源码守卫：onHostMessage 只注册到 hostListeners，不再有扩展分支', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../src/platform.ts', import.meta.url), 'utf8');
+  const at = src.indexOf('export function onHostMessage');
+  assert.ok(at > 0, '应当能找到 onHostMessage 定义');
+  // 只取这个函数的函数体（到第一个顶格 '}' 为止）——600 字符窗口会连带下一个
+  // onMessageFromHost（它本来就该用 chrome.runtime.onMessage，别误判）
+  const rest = src.slice(at);
+  const end = rest.indexOf('\n}');
+  assert.ok(end > 0, '应当能找到 onHostMessage 的结尾');
+  const body = rest.slice(0, end + 2);
+  assert.ok(!/chrome\.runtime\.onMessage/.test(body), 'onHostMessage 里不该再触碰 chrome.runtime.onMessage');
+  assert.match(body, /hostListeners\.push\(handler\);/);
 });
 
 test('扩展分支：sendToHost 的应答原样透传（sendMessage 返回 undefined 不抛）', async () => {
@@ -178,6 +137,17 @@ test('resolveBase：目录 URL 补尾斜杠，文件/根路径/已带斜杠都�
   // baseURI 带查询串/哈希：斜杠必须补在 pathname 末尾，不能补到查询串后面
   assert.equal(base('/easysub', 'https://u.github.io/easysub?fresh=1#top'),
                'https://u.github.io/easysub/');
+  // PC5：**带点的目录**（GitHub Pages 仓库名 easysub.v2 / 自建站 /app/1.2）仍是目录，
+  // 以前"末段含点即当文件"会漏补斜杠，资源照样解析到父目录
+  assert.equal(base('/easysub.v2', 'https://u.github.io/easysub.v2'), 'https://u.github.io/easysub.v2/');
+  assert.equal(base('/app/1.2', 'https://h/app/1.2'), 'https://h/app/1.2/');
+  assert.equal(base('/easysub.v2', 'https://u.github.io/easysub.v2?fresh=1'), 'https://u.github.io/easysub.v2/');
+  // PC5：已知静态文件后缀 → 原样（不补斜杠）
+  assert.equal(base('/easysub/app.js', 'https://u.github.io/easysub/app.js'),
+               'https://u.github.io/easysub/app.js');
+  assert.equal(base('/easysub/wasm/sherpa-onnx-wasm-main-asr.data',
+                    'https://u.github.io/easysub/wasm/sherpa-onnx-wasm-main-asr.data'),
+               'https://u.github.io/easysub/wasm/sherpa-onnx-wasm-main-asr.data');
 });
 
 test('★ resolveBase 修掉了「wasm/ 解析到父目录」的真实故障', () => {
@@ -185,4 +155,58 @@ test('★ resolveBase 修掉了「wasm/ 解析到父目录」的真实故障', (
   assert.equal(wrong, 'https://u.github.io/wasm/', '这是要防的旧行为（父目录）');
   const fixed = new URL('wasm/', platform.resolveBase('/easysub', 'https://u.github.io/easysub')).href;
   assert.equal(fixed, 'https://u.github.io/easysub/wasm/');
+  // PC5：带点的目录名同样不能被漏掉（否则就是同一个故障的另一种地址写法）
+  const fixedDotted = new URL('wasm/', platform.resolveBase('/easysub.v2', 'https://u.github.io/easysub.v2')).href;
+  assert.equal(fixedDotted, 'https://u.github.io/easysub.v2/wasm/');
+});
+
+// PC6：Web 版 storage.set 的两个坑
+//   ① JSON.stringify(undefined/函数/Symbol) 返回 undefined → 以前会把字面量 "undefined"
+//      写进 localStorage（之后 JSON.parse 抛错，键"消失"但脏数据还在）；
+//   ② 多键写入时第 N 个失败，前 N-1 个已经落盘 —— 调用方却收到 reject（"设置没保存"）。
+test('PC6 storage.set（Web）：不可序列化的值整体拒绝，一个键都不写；多键不再部分落盘', async (t) => {
+  const savedChrome = globalThis.chrome;
+  const savedLs = globalThis.localStorage;
+  delete globalThis.chrome;                       // 必须走 Web（localStorage）分支
+  class FakeLS {
+    #m = new Map();
+    get length() { return this.#m.size; }
+    key(i) { return [...this.#m.keys()][i] ?? null; }
+    getItem(k) { return this.#m.has(k) ? this.#m.get(k) : null; }
+    setItem(k, v) { this.#m.set(k, String(v)); }
+    removeItem(k) { this.#m.delete(k); }
+    clear() { this.#m.clear(); }
+  }
+  globalThis.localStorage = new FakeLS();
+  t.after(() => {
+    delete globalThis.localStorage;
+    if (savedLs !== undefined) globalThis.localStorage = savedLs;
+    if (savedChrome !== undefined) globalThis.chrome = savedChrome;
+  });
+  const store = await import('../src/platform.ts?store');
+  assert.equal(store.IS_EXTENSION, false, '这条必须真的跑在 Web 分支上');
+  const raw = (k) => globalThis.localStorage.getItem('easysub:' + k);
+
+  // ① 正常写：单键 / 多键都能落盘，且是 JSON 序列化后的形态
+  await store.storage.set({ okNum: 1, okStr: 'x' });
+  assert.equal(raw('okNum'), '1');
+  assert.equal(raw('okStr'), '"x"');
+
+  // ② undefined → reject（TypeError），且不写任何键
+  await assert.rejects(store.storage.set({ bad: undefined }), TypeError);
+  assert.equal(raw('bad'), null, 'undefined 不能变成字面量 "undefined"');
+
+  // ③ 多键里混一个 undefined → 一个键都不写（序列化阶段就失败，不能部分落盘）
+  await assert.rejects(store.storage.set({ a: 'A', b: undefined }), TypeError);
+  assert.equal(raw('a'), null, '序列化阶段失败时不能先写前一个键');
+  assert.equal(raw('b'), null);
+
+  // ④ 函数 / Symbol 同样不可序列化
+  await assert.rejects(store.storage.set({ fn: () => 1 }), TypeError);
+  assert.equal(raw('fn'), null);
+  await assert.rejects(store.storage.set({ sym: Symbol('s') }), TypeError);
+  assert.equal(raw('sym'), null);
+
+  // ⑤ 读回一致（lsGet 的 JSON.parse 不会因为上面的写入而抛错）
+  assert.deepEqual(await store.storage.get(['okNum', 'okStr']), { okNum: 1, okStr: 'x' });
 });

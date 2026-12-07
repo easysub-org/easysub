@@ -54,11 +54,29 @@ export const storage = {
   },
   set(items: Record<string, any>): Promise<void> {
     if (IS_EXTENSION) return chrome.storage.local.set(items);
+    // 坑：先**全部序列化成功**再落盘，不能边序列化边写。
+    //   · `JSON.stringify(undefined/函数/Symbol)` 返回 undefined，setItem 会把字面量 "undefined"
+    //     存进去；之后 lsGet 对它 JSON.parse 抛错 → 当键不存在（脏数据白占配额，还看不见）。
+    //   · 多键写入时第 N 个键失败，前 N-1 个已经落盘，而 Promise 却 reject —— 调用方
+    //     以为整次没生效（"设置没保存"），实际存了一半。
+    const pairs: Array<[string, string]> = [];
     try {
-      for (const k of Object.keys(items)) localStorage.setItem(LS_PREFIX + k, JSON.stringify(items[k]));
+      for (const k of Object.keys(items)) {
+        const s = JSON.stringify(items[k]);
+        if (s === undefined) {
+          return Promise.reject(new TypeError(`storage.set: "${k}" 的值不可序列化（${typeof items[k]}）`));
+        }
+        pairs.push([k, s]);
+      }
     } catch (e) {
-      // 坑：写失败**不能**静默吞掉。transcript-store 依赖这个 Promise reject 才会走 onError
-      //（"至少留一条日志"）——配额满/隐私模式下以前表现为"写入成功但下次打开全没了"。
+      // 不可序列化的值（循环引用 / BigInt 等）：同样一个键都不写
+      return Promise.reject(e);
+    }
+    try {
+      for (const [k, s] of pairs) localStorage.setItem(LS_PREFIX + k, s);
+    } catch (e) {
+      // 写入阶段仍可能中途失败（配额在写的过程中被占满）：localStorage 没有事务，只能把真实
+      // 错误照实抛给调用方 —— transcript-store 依赖这个 reject 走 onError（"至少留一条日志"）。
       // 读/删仍保持宽松语义（读不到不是故障），只有写收紧。
       return Promise.reject(e);
     }
@@ -139,16 +157,23 @@ export function resolveUrl(path: string): string {
   }
 }
 
+// 坑：以前这里用"末段含点即当文件"（`/\.[A-Za-z0-9]+$/`）。静态托管的**目录名允许带点**
+// （GitHub Pages 项目站的仓库名可以是 `easysub.v2`、自建站 /app/1.2），那种地址不会被补
+// 斜杠，W2 的修复对它无效 —— wasm/模型/浮窗仍解析到父目录、整页 404。所以改成白名单：
+// 只有确实像静态文件的末段才当文件，其余一律按目录处理。
+const STATIC_FILE_EXT = /\.(html?|js|mjs|css|json|map|png|jpe?g|svg|ico|wasm|data|txt|zip)$/i;
+
 /** 纯逻辑（便于单测）：把文档 URL 修正成可作相对路径基准的形式。
  *  - pathname 已以 '/' 结尾（根路径或目录）：baseURI 本身就对，不重复补；
- *  - pathname 末段含扩展名（index.html / app.js）：说明这是文件，baseURI 本身就对；
- *  - 其余（如 GitHub Pages 的 /easysub，无扩展名、无尾斜杠）：视作目录，补一个 '/'。
+ *  - pathname 末段是**已知静态文件后缀**（index.html / app.js / model.data）：
+ *    说明这是文件，baseURI 本身就对；
+ *  - 其余（如 GitHub Pages 的 /easysub、含点的仓库名 /repo.v2）：视作目录，补一个 '/'。
  *  补斜杠走 URL 对象而不是字符串拼接：baseURI 带 ?query/#hash 时，字符串末尾追加会补到
  *  查询串后面（.../easysub?x/ 仍然解析到父目录）。
  */
 export function resolveBase(pathname: string, baseURI: string): string {
   const p = pathname || '/';
-  if (/\/$/.test(p) || /\.[A-Za-z0-9]+$/.test(p)) return baseURI;
+  if (/\/$/.test(p) || STATIC_FILE_EXT.test(p)) return baseURI;
   try {
     const u = new URL(baseURI);
     if (!u.pathname.endsWith('/')) u.pathname += '/';
@@ -190,40 +215,14 @@ export function sendToHost(msg: any): Promise<any> {
   return Promise.resolve(dispatch(hostListeners, msg));
 }
 
-// 宿主侧注册（Web 专用；扩展的 background 用自己的 onMessage）
+// 宿主侧注册——**仅 Web 宿主用**：扩展的 background 有自己的 `chrome.runtime.onMessage`
+// （见上方注释），根本不走这里。
+//
+// 为什么不留扩展分支：本函数的唯一调用方是 `web/host.ts`（只打进 dist-web），那条分支是
+// 死代码；而且真被扩展侧复用时会和 background 自己的监听器**双重 sendResponse**
+// （Chrome 只采纳第一个，第二个被静默丢弃）——应答值取决于注册顺序，极难排查。
+// 扩展侧要收消息请直接在 background.ts 里用 chrome.runtime.onMessage。
 export function onHostMessage(handler: MsgHandler): void {
-  if (IS_EXTENSION) {
-    chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any) => {
-      // 坑：不能只判 `handler(msg) === true` —— 宿主 handler 允许返回 Promise
-      // （web/host.ts 的 GET_STATUS 就是异步回源 storage），而 handler 返回的
-      // Promise 既不会等于 true、也不会自动把值送回去，于是应答通道被静默丢弃。
-      // 这里两种返回都接住：
-      //   · Promise → 必须 return true 保持通道打开，resolve 后再 sendResponse；
-      //   · 同步返回 undefined → 该 handler 不认这条消息，让后面的监听器接；
-      //   · 其它同步值 → 立刻作为应答。
-      let ret: any;
-      try {
-        ret = handler(msg);
-      } catch (e) {
-        console.error('[EasySub] 消息处理异常', e);
-        return undefined;
-      }
-      if (ret && typeof ret.then === 'function') {
-        ret.then(
-          (value: any) => { try { sendResponse(value); } catch { /* 通道已关 */ } },
-          (e: any) => {
-            console.error('[EasySub] 异步消息处理异常', e);
-            try { sendResponse(undefined); } catch { /* 通道已关 */ }
-          },
-        );
-        return true;   // 保持通道打开，等 Promise 落地
-      }
-      if (ret === undefined) return undefined;
-      sendResponse(ret);
-      return undefined;
-    });
-    return;
-  }
   hostListeners.push(handler);
 }
 
@@ -265,10 +264,18 @@ export const DEFAULT_AUDIO_SOURCE: 'tab' | 'system' | 'mic' | 'page' =
   IS_EXTENSION ? (HAS_TAB_SOURCE ? 'tab' : (HAS_PAGE_SOURCE ? 'page' : 'tab')) : 'system';
 
 // 当前活动标签页 id。Web 版没有"标签页"概念（音源只有系统音频/麦克风），恒为 null。
+// 失败也返回 null（契约与 Web 分支一致）：扩展被重载后旧弹窗会成孤儿上下文
+// （"Extension context invalidated"），chrome.tabs.query 会抛/拒绝 —— 不接住的话
+// panel 的 doStartCore 没有包这一句，表现为未处理 rejection + Hero 永远停在"正在加载模型…"；
+// 返回 null 就能走它既有的 `if (!tabId)` 早退（有可见文案、也会清掉加载态）。
 export async function getActiveTabId(): Promise<number | null> {
   if (!IS_EXTENSION) return null;
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tabs[0]?.id ?? null;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tabs[0]?.id ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // 包内是否自带该资源（用于判定 full/lite 版 vs nomodel 版）。
