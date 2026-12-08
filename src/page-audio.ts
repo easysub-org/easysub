@@ -22,7 +22,7 @@
 //   ✓ 普通 <video>/<audio>、MSE/blob 播放器（B 站/YouTube 网页）、同源 iframe
 //   ✗ DRM/EME（静音）、跨域且无 CORS 的媒体（静音）、跨域 iframe、纯 WebAudio 播放器
 
-interface PageAudioGraph { node: AudioWorkletNode }
+interface PageAudioGraph { node: AudioWorkletNode; source?: MediaElementAudioSourceNode }
 
 const INSTANCE_KEY = '__easysubPageAudio';
 const DIAG_SILENCE_AFTER_CHUNKS = 12;
@@ -33,8 +33,13 @@ interface PageAudioState {
   ctx: AudioContext | null;
   workletReady: boolean;
   graphs: WeakMap<HTMLMediaElement, PageAudioGraph>;
-  elements: WeakSet<HTMLMediaElement>;
-  /** 已接入元素计数：WeakSet 没有 size，诊断只用到数量。 */
+  /** 已接入的 { 元素, 源节点 }（可迭代，用于回收）：元素被页面移除后必须 disconnect 它的
+   *  源节点 —— 否则混音总线（state.mix）会一直强引用源节点，媒体元素随之永不回收，
+   *  attachedCount 只增不减（SPA 反复换播放器时 CPU/内存缓增）。
+   *  可选：跨注入共享下来的旧 state 可能没有这个字段，访问处一律用 `||= new Set()` 迁移。 */
+  sourceNodes?: Set<{ el: HTMLMediaElement; source: MediaElementAudioSourceNode }>;
+  /** 已接入元素的**累计**计数（只增，供 diag 对照"当前还挂着几个"——当前数量看
+   *  sourceNodes.size；台账 PA2 删掉了只写不读的 `elements: WeakSet` 死字段）。 */
   attachedCount: number;
   /** 混音总线 + 唯一的 worklet 节点（所有媒体元素汇到这里，避免多节点交错/多份 worklet）。 */
   mix: GainNode | null;
@@ -59,7 +64,7 @@ function createState(): PageAudioState {
     ctx: null,
     workletReady: false,
     graphs: new WeakMap(),
-    elements: new WeakSet(),
+    sourceNodes: new Set(),
     attachedCount: 0,
     mix: null,
     tap: null,
@@ -197,8 +202,8 @@ async function attach(el: HTMLMediaElement): Promise<void> {
     // ③ 旁路接回 destination（经 worklet 透传），用户照常听见声音。
     if (!state.mix || !state.tap) throw new Error('音频总线未就绪');
     source.connect(state.mix);
-    state.graphs.set(el, { node: state.tap });
-    state.elements.add(el);
+    state.graphs.set(el, { node: state.tap, source });
+    (state.sourceNodes ||= new Set()).add({ el, source });
     state.attachedCount = (state.attachedCount || 0) + 1;
     diag(`已接入媒体元素（累计 ${state.attachedCount}）`);
   } catch (e: any) {
@@ -207,15 +212,33 @@ async function attach(el: HTMLMediaElement): Promise<void> {
   }
 }
 
+/**
+ * 回收"已经被页面移除"的元素所对应的源节点（PA1）。
+ * createMediaElementSource 是永久改道，元素离开 DOM 后不会再出声，但混音总线仍强引用它的
+ * 源节点 → 媒体元素与解码器一起泄漏（SPA 反复换播放器时音频图只增不减）。
+ * **只断开已离开页面的元素**：仍在页面里的必须保持连接，否则本页第二次开始就接不回来了
+ * （每元素只能 createMediaElementSource 一次）。AudioContext 本身不动 —— 它是复用的。
+ */
+function reclaimDetached(): void {
+  const nodes = (state.sourceNodes ||= new Set());
+  for (const entry of nodes) {
+    if (entry.el.isConnected) continue;
+    try { entry.source.disconnect(); } catch { /* 已断开 / 上下文已关闭 */ }
+    nodes.delete(entry);
+  }
+}
+
 function scan(): void {
   if (!state.running) return;
   if (!frameIsRelevant()) return;   // 跨域子帧不参与（广告 iframe 之类）
   const els = Array.from(document.querySelectorAll('video, audio')) as HTMLMediaElement[];
   if (!els.length) {
+    reclaimDetached();   // 页面已没有任何媒体元素：把之前接过的全部回收掉
     diag('页面暂未发现 <video>/<audio>（等待播放）');
     return;
   }
   for (const el of els) void attach(el);
+  reclaimDetached();
 }
 
 function onMediaEvent(ev: Event): void {
@@ -335,10 +358,19 @@ const msgHandler = (msg: any, _sender: any, sendResponse: any) => {
     sendResponse({ ok: true });
     return;
   }
+  // 台账 PA3：这条**没有任何自动发送方** —— 端口方向是 page-audio → background（diag() 就是
+  // 走端口上行），background 只收不转。保留它是**人工调试入口**：在扩展页控制台对目标 tab
+  // 执行 `chrome.tabs.sendMessage(tabId, { type: 'PAGE_AUDIO_DIAG' })` 即可拿到页面音频的
+  // 现场状态（排查"没字幕/没声音"时唯一能从外部看到 state 的手段），别为它加自动调用。
+  // 摘要同时放进应答：会话没在跑时端口为空，diag() 什么也发不出去，只有返回值看得到。
   if (msg?.type === 'PAGE_AUDIO_DIAG') {
-    diag(`manual diag: media=${document.querySelectorAll('video, audio').length} graph=${state.attachedCount} ` +
-      `worklet=${state.workletReady ? 'ok' : 'no'} chunks=${state.chunks}`);
-    sendResponse({ ok: true });
+    const nodes = (state.sourceNodes ||= new Set());
+    const summary = `media=${document.querySelectorAll('video, audio').length}`
+      + ` attached=${nodes.size}/${state.attachedCount}`
+      + ` worklet=${state.workletReady ? 'ok' : 'no'} ctx=${state.ctx?.state || 'none'}`
+      + ` running=${state.running ? 'yes' : 'no'} chunks=${state.chunks}`;
+    diag(`manual diag: ${summary}`);
+    sendResponse({ ok: true, summary });
   }
 };
 const prevMsgHandler = (window as any)[MSG_HANDLER_KEY];
