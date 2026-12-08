@@ -1652,6 +1652,14 @@ export class AsrEngine {
       muteGain.gain.value = 0;
       node.connect(muteGain);
       muteGain.connect(ctx.destination);
+      // 坑（WL1）：process() 抛错后 worklet 会被规范**永久停用**（节点输出恒静音、不可复活），
+      // 而它是本场唯一的出块口 —— 不接这个事件就变成"界面在跑、永远没字幕、也不报错"的
+      // 幽灵会话。与上面"挂起/未启动"同一收敛口径：上报 ERROR，由宿主 cleanupAll/stopSession 收敛。
+      node.onprocessorerror = () => {
+        if (this.audioCtx !== ctx || this.workletNode !== node) return;
+        this.log('AudioWorklet 处理线程异常，采集已停止');
+        this.sink.toPanel({ type: 'ERROR', message: '音频处理线程异常（worklet 已停止），请重新开始识别' });
+      };
 
       // 坑：文档冷启动时可能没有用户激活，AudioContext 会以 suspended 启动；此时渲染图不推进、
       // worklet 永不回包 —— "无音频、无字幕、无报错，界面停在运行中"。运行中被系统挂起

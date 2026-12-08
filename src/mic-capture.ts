@@ -142,6 +142,14 @@ export class MicCapture {
         processorOptions: { pushMs: this.opts.pushMs || 0 },
       });
       src.connect(node);
+      // 坑（WL1）：AudioWorklet 的 process() 抛错会被规范**永久停用**（节点输出恒静音、不可复活），
+      // 而本节点是麦克风唯一的出块口 —— 不接这个事件就是"界面在跑、永远没字幕、也不报错"的
+      // 幽灵会话。按既有失败路径收敛（stop + fail → 宿主 ERROR）。
+      node.onprocessorerror = () => {
+        if (this.node !== node) return;   // 已被新一次装配接管，或已释放
+        this.stop();
+        this.fail('WorkletCrash', '音频处理线程异常');
+      };
       node.port.onmessage = (ev: MessageEvent) => {
         if (!ev.data?.audio) return;
         const raw = new Float32Array(ev.data.audio);

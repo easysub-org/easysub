@@ -141,6 +141,17 @@ async function ensureContext(): Promise<AudioContext | null> {
       state.mix = mix;
       state.tap = tap;
       state.workletReady = true;
+      // 坑（WL1）：AudioWorklet 的 process() 抛错会被规范**永久停用**（节点输出恒静音、不可复活）。
+      // 这条 worklet 同时是"旁路"，它一死页面视频/音频会整体变哑，而且没有任何报错。
+      // 清掉引用并置 workletReady=false：下一次 ensureContext（下次开始/媒体事件）会重建节点
+      // —— 至少让旁路可恢复，并在日志里留下一条可查的原因。
+      tap.onprocessorerror = () => {
+        if (state.tap !== tap) return;   // 已被更新的一次初始化接管
+        state.workletReady = false;
+        state.tap = null;
+        state.mix = null;
+        diag('worklet processor 异常停摆（页面音频旁路已失效），下次开始会重建');
+      };
       diag(`worklet=ok ctx=${ctx.state} sr=${ctx.sampleRate}`);
       return ctx;
     } catch (e: any) {

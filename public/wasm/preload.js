@@ -11,14 +11,12 @@ var Module = {
     // 这里同步返回即可被加载器的 fetch 无缝接管；包内自带 .data 时 __asrDataUrl
     // 为空走宿主给的基址
     if (path.endsWith('.data') && window.__asrDataUrl) return window.__asrDataUrl;
-    var base = window.__easysubWasmBase;
-    if (!base) {
-      // 兜底：宿主忘了挂基址时按本脚本自身位置推导（扩展里这条走不到，
-      // 因为扩展必须经 chrome.runtime.getURL 才能绕过页面 CSP）
-      base = (typeof document !== 'undefined' && document.currentScript)
-        ? document.currentScript.src.replace(/[^/]*$/, '')
-        : 'wasm/';
-    }
+    // 宿主**必须**在加载本脚本前挂好 window.__easysubWasmBase（扩展 = chrome.runtime.getURL('wasm/')，
+    // Web = resolveUrl('wasm/')）。兜底只适用于"preload.js 与加载器/模型同目录部署"的静态托管场景。
+    // 坑（WL4）：原注释写"按本脚本自身位置推导"，但 locateFile 是被 emscripten 加载器回调的，
+    // 那时 document.currentScript 指向的是**加载器**（或已为 null），不可能是本脚本 —— 所以那条
+    // 分支实际等价于下面的 'wasm/' 字面量，这里直接写成显式兜底，行为不变。
+    var base = window.__easysubWasmBase || 'wasm/';
     return base + path;
   },
   onRuntimeInitialized: function() {

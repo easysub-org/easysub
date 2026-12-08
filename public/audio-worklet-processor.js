@@ -17,9 +17,13 @@ class AudioBufferProcessor extends AudioWorkletProcessor {
     super();
     this.buffer = [];
     this.acc = 0;
+    //: pull 模式下累计待回吐的样本数（WL3：主线程长阻塞时缓冲无界增长的兜底上限）。
+    this.pending = 0;
     const pushMs = Number(options && options.processorOptions && options.processorOptions.pushMs) || 0;
     // 目标块长：约 60ms。0 表示只走 pull，永远不主动回吐。
     this.interval = pushMs > 0 ? Math.max(1024, Math.round(sampleRate * pushMs / 1000)) : 0;
+    //: pull 模式的缓冲上限：约 2 秒。超过就主动回吐一次，避免主线程卡住时音频线程内存无界增长。
+    this.maxPending = Math.max(4096, Math.round(sampleRate * 2));
     this.port.onmessage = (e) => {
       if (e.data === 'flush') this.flush();
     };
@@ -35,6 +39,7 @@ class AudioBufferProcessor extends AudioWorkletProcessor {
       offset += b.length;
     }
     this.buffer = [];
+    this.pending = 0;
     // ponytail: out.buffer 在 transfer 后被 detached，不可再读
     this.port.postMessage({ audio: out.buffer, sampleRate: sampleRate }, [out.buffer]);
   }
@@ -43,12 +48,19 @@ class AudioBufferProcessor extends AudioWorkletProcessor {
     const input = inputs[0];
     if (input && input[0] && input[0].length > 0) {
       this.buffer.push(new Float32Array(input[0]));
+      this.pending += input[0].length;
       if (this.interval > 0) {
         this.acc += input[0].length;
         if (this.acc >= this.interval) {
           this.acc = 0;
           this.flush();
         }
+      } else if (this.pending >= this.maxPending) {
+        // 坑（WL3）：pull 模式只在主线程发 'flush' 时清缓冲。主线程被长任务（模型加载/翻译
+        // 初始化/GC）卡住时这里会无界增长（48k ≈ 190KB/s），解除阻塞后还要在音频线程做一次
+        // 大分配（可能爆音）。设 ≈2 秒上限：超了就主动回吐一次，走同一条 flush 路径，
+        // 接收端无感知（它本来就按任意长度接收）。
+        this.flush();
       }
     }
     // ponytail: 返回 false 会导致 processor 被 GC，buffer 累积永远不释放

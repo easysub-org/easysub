@@ -20,8 +20,11 @@ class PageAudioTap extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const opts = (options && options.processorOptions) || {};
-    // 一帧的样本数：48k 下 2048 ≈ 43ms（16k 下 ≈ 128ms 的等价时长，引擎侧会重采样）
-    this._target = Math.max(128, opts.frameSamples || 2048);
+    // 一帧的样本数：48k 下 2048 ≈ 43ms（16k 下 ≈ 128ms 的等价时长，引擎侧会重采样）。
+    // 坑（WL2）：render quantum 恒为 128 帧，帧长必须取整到 128 的倍数 —— 否则跨界那个
+    // quantum 里超出 _target 的样本会被丢弃，帧长与音频都不连续。
+    const want = Number(opts.frameSamples) || 2048;
+    this._target = Math.max(128, Math.round(want / 128) * 128);
     this._buf = new Float32Array(this._target);
     this._filled = 0;
     this._sumSq = 0;
@@ -56,9 +59,13 @@ class PageAudioTap extends AudioWorkletProcessor {
     // ② 攒帧 → 回传（附带这一帧的 RMS，供内容脚本判断"是不是被 DRM/跨域静音了"）
     const ch = input[0];
     for (let i = 0; i < ch.length; i++) {
-      if (this._filled < this._target) this._buf[this._filled++] = ch[i];
-      this._sumSq += ch[i] * ch[i];
-      this._count++;
+      if (this._filled < this._target) {
+        this._buf[this._filled++] = ch[i];
+        // 坑（WL2）：RMS 只统计**真正入缓冲**的样本，否则跨界的多余样本会让 rms 与回传帧
+        // 的数据不一致（帧长恒等于 _target，被丢弃的那部分在外面完全不可见）。
+        this._sumSq += ch[i] * ch[i];
+        this._count++;
+      }
     }
     if (this._filled >= this._target) {
       const rms = Math.sqrt(this._sumSq / Math.max(1, this._count));
