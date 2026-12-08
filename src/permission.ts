@@ -30,6 +30,10 @@ async function applyLang() {
   document.getElementById('permissionDesc')!.textContent = tr('permissionDesc');
   document.getElementById('permissionBtnText')!.textContent = tr('permissionGrant');
   btnLang.textContent = tr('langSwitch');
+  // 台账 X6：本页是独立文档，panel/subtitle-shell 那两处修的 <html lang> 与页面标题
+  // 都不会传过来 —— 用户在这里点「EN」后，读屏/浏览器翻译仍按中文处理，标签页标题也还是中文。
+  document.documentElement.lang = currentLang === 'zh_CN' ? 'zh-CN' : 'en';
+  document.title = tr('permissionTitle');
   if (showingGranted) setStatusLine(tr('permissionGranted'), 'ok');
 }
 

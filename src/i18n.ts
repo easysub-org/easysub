@@ -7,6 +7,8 @@ import { storage } from './platform';
 const strings: Record<string, Record<string, string>> = {
   zh_CN: {
     appTitle: '易字幕 开发版本',
+    // 台账 X7：页面标题（浏览器标签页可见）。applyLang 会把它写到 document.title。
+    webPageTitle: '易字幕 Web',
     btnStart: '开始',
     btnStop: '停止',
     audioSource: '音频来源',
@@ -387,6 +389,7 @@ const strings: Record<string, Record<string, string>> = {
   },
   en: {
     appTitle: 'EasySub 开发版本',
+    webPageTitle: 'EasySub Web',
     btnStart: 'Start',
     btnStop: 'Stop',
     audioSource: 'Audio Source',

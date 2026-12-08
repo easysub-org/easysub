@@ -84,8 +84,11 @@ body[data-app="web"] .container {
   body[data-app="web"] #transcriptBox { max-height: 340px; }
   body[data-app="web"] .preview { max-height: 240px; min-height: 120px; }
   /* 状态栏与免责声明贴最后通栏：不给它们显式位置的话，两个未定位元素会被自动
-     放进第一列，状态日志被挤成一条窄缝（宽屏下尤其明显） */
+     放进第一列，状态日志被挤成一条窄缝（宽屏下尤其明显）。
+     台账 X10：底部的「查看所有日志」按钮（.log-entry）同样漏了位置 —— 它会被丢到一个
+     隐式行里、只占第一列，看起来像没排版；一并通栏。 */
   body[data-app="web"] .status-bar,
+  body[data-app="web"] .log-entry,
   body[data-app="web"] .disclaimer { grid-column: 1 / -1; }
 }
 
@@ -114,8 +117,9 @@ body[data-app="web"] .container {
   #textPreview { grid-area: preview; }
   .web-note { grid-area: note; }
   body[data-app="web"] #transcriptBox { max-height: 260px; }
-  /* 同宽屏块：状态栏与免责声明通栏，别被自动放进第一列 */
+  /* 同宽屏块：状态栏、日志入口与免责声明通栏，别被自动放进第一列 */
   body[data-app="web"] .status-bar,
+  body[data-app="web"] .log-entry,
   body[data-app="web"] .disclaimer { grid-column: 1 / -1; }
 }
 

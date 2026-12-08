@@ -12,6 +12,9 @@
   --green: #34c759;
   --orange: #ff9500;
   --red: #ff3b30;
+  /* 台账 X4：`--err` 以前只被使用、从未定义（凡用到都落到写死的 fallback）。补上定义：
+     深色底用亮一档的红（与 .log-line.error 同色），浅色模式在下方覆盖为深红。 */
+  --err: #f87171;
   /* 坑：--accent 是主题系统唯一取色口，控件一律引变量。使用场合纪律（四处）：
      主按钮 / 选中态(toggle·swatch·seg active) / 焦点环 / 波形当前柱——其余一律中性灰阶。
      去 AI 味：glow 变量已删除；莫兰迪降饱和，暗底对比均 ≥4.5:1 */
@@ -54,6 +57,8 @@ body[data-mode="light"] {
   --border: rgba(0, 0, 0, 0.09);
   --text: rgba(0, 0, 0, 0.87);
   --text2: rgba(0, 0, 0, 0.52);
+  color-scheme: light;   /* 台账 X3：与上方 body 的 dark 成对 */
+  --err: #dc2626;        /* 台账 X4：浅色底用深红，对比更足 */
 }
 /* —— 背景四方案的浅色变体（t30）：双 attr 特异性(0,2,1)压过上方通用浅色组(0,1,1)，
    四选一在浅色下真实生效且肉眼可辨（暖灰白/纯白/冷灰蓝/米暖）。
@@ -109,6 +114,9 @@ body {
   letter-spacing: 0.2px;
   background: var(--bg);
   color: var(--text);
+  /* 台账 X3：声明颜色方案，残余原生控件（select 下拉弹层、未自绘的 checkbox、
+     滚动条）才会跟随深浅模式；浅色在下方 data-mode="light" 覆盖 */
+  color-scheme: dark;
   padding: 14px;
   border-radius: var(--radius);
   -webkit-font-smoothing: antialiased;
@@ -259,7 +267,6 @@ body.anim .container.loaded > :nth-child(8) { transition-delay: 280ms; }
 }
 
 /* Sections */
-.section { display: flex; flex-direction: column; gap: 5px; }
 /* 去 AI 味：去 uppercase/letter-spacing（中文无意义且显模板味）；规格定稿 11px/600/--text2 */
 .section-label { font-size: 11px; font-weight: 600; color: var(--text2); }
 .card > .section-label + .section-label:not(:first-child),
@@ -299,18 +306,20 @@ body.anim .container.loaded > :nth-child(8) { transition-delay: 280ms; }
 /* Row */
 .row { display: flex; align-items: center; gap: 6px; }
 .row label { font-size: 12px; cursor: pointer; user-select: none; }
-.row .note { font-size: 10px; color: var(--text2); margin-left: 4px; opacity: 0.7; }
 /* iOS 风格自绘开关：appearance:none 让 checkbox 本体充当轨道、::after 充当滑块。
    坑：不能换成 div/span 自绘——必须保留 <input type=checkbox> 原生语义层，
-   键盘空格切换、label for 关联、onchange 全部照旧，五个开关的业务逻辑零改动。 */
-.row input[type="checkbox"] {
+   键盘空格切换、label for 关联、onchange 全部照旧，五个开关的业务逻辑零改动。
+   台账 X3：选择器**不再限定在 .row 内** —— 日志窗的 #logOnlyErrors 挂在
+   `.log-tools > label.log-filter` 里，以前落在样式之外，深色模态里露出原生浅色方框。
+   全仓 checkbox 只有这一处不在 .row（其余十个都在），放宽不会误伤。 */
+input[type="checkbox"] {
   -webkit-appearance: none; appearance: none;
   width: 44px; height: 24px; flex-shrink: 0; margin: 0; position: relative;
   border-radius: 999px; background: var(--surface-hover); border: 1px solid var(--border);
   cursor: pointer; outline: none;
   transition: background 200ms var(--ease-out), border-color 200ms var(--ease-out);
 }
-.row input[type="checkbox"]::after {
+input[type="checkbox"]::after {
   content: ''; position: absolute; top: 2px; left: 2px;
   width: 18px; height: 18px; border-radius: 50%; background: #fff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
@@ -318,18 +327,18 @@ body.anim .container.loaded > :nth-child(8) { transition-delay: 280ms; }
   transition: transform 220ms var(--ease-out), width 120ms var(--ease-out);
 }
 /* 选中态引主题 accent（随色板切换），不再写死绿色 */
-.row input[type="checkbox"]:checked { background: var(--accent); border-color: transparent; }
-.row input[type="checkbox"]:checked::after { transform: translateX(20px); }
-.row input[type="checkbox"]:active::after { width: 21px; }
-.row input[type="checkbox"]:checked:active::after { transform: translateX(17px); }
+input[type="checkbox"]:checked { background: var(--accent); border-color: transparent; }
+input[type="checkbox"]:checked::after { transform: translateX(20px); }
+input[type="checkbox"]:active::after { width: 21px; }
+input[type="checkbox"]:checked:active::after { transform: translateX(17px); }
 /* 禁用态（如 mic 音源下"显示字幕"被锁定）：必须让用户看出不可操作，而不是点了没反应 */
-.row input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; }
-.row input[type="checkbox"]:disabled::after { box-shadow: none; }
+input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; }
+input[type="checkbox"]:disabled::after { box-shadow: none; }
 /* 紧凑版开关（波形就近行专用）：36×20 轨道+14 滑块，行程同步缩放 */
-.row input[type="checkbox"].toggle-sm { width: 36px; height: 20px; }
-.row input[type="checkbox"].toggle-sm::after { width: 14px; height: 14px; }
-.row input[type="checkbox"].toggle-sm:checked::after { transform: translateX(16px); }
-.row input[type="checkbox"].toggle-sm:checked:active::after { transform: translateX(13px); }
+input[type="checkbox"].toggle-sm { width: 36px; height: 20px; }
+input[type="checkbox"].toggle-sm::after { width: 14px; height: 14px; }
+input[type="checkbox"].toggle-sm:checked::after { transform: translateX(16px); }
+input[type="checkbox"].toggle-sm:checked:active::after { transform: translateX(13px); }
 
 /* Icon button */
 /* 坑：hidden 属性的 display:none 来自 UA 样式表，会被 .icon-btn 等作者样式的 display 覆盖
@@ -584,10 +593,10 @@ input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.2); }
    range 基础规则的 outline:none 特异性低于带 :focus-visible 的选择器，此处可正常覆盖 */
 .btn:focus-visible, .icon-btn:focus-visible, .help-btn:focus-visible,
 .search-clear:focus-visible, .swatch:focus-visible,
-.row input[type="checkbox"]:focus-visible, input[type="range"]:focus-visible {
+input[type="checkbox"]:focus-visible, input[type="range"]:focus-visible {
   outline: 1.5px solid var(--accent); outline-offset: 2px; border-radius: 6px;
 }
-.row input[type="checkbox"]:focus-visible { border-radius: 999px; }
+input[type="checkbox"]:focus-visible { border-radius: 999px; }
 .swatch:focus-visible { border-radius: var(--radius-btn); }
 /* 搜索框焦点画在容器上（内部 input 已去 outline），负 offset 贴边不外扩 */
 .search-wrap:focus-within {
@@ -751,7 +760,11 @@ body[data-mode="light"] .unsup-card { box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2)
 .export-select {
   background: var(--surface-input); color: var(--text);
   border: 1px solid var(--border); border-radius: 6px;
-  padding: 3px 6px; font: 500 11px/1.4 inherit; margin-left: auto;
+  /* 台账 X2：以前写 `font: 500 11px/1.4 inherit` —— inherit 是全局关键字，不能出现在
+     font 简写的 family 位，整条声明被丢弃，下拉框用的是浏览器默认 select 字体（比同排按钮大一号）。
+     拆开写，字体继承自面板、字号/字重按设计值。 */
+  padding: 3px 6px; font-size: 11px; font-weight: 500; line-height: 1.4; font-family: inherit;
+  margin-left: auto;
 }
 
 /* —— 浏览器兼容性自检（首次启动弹一次，两端共用；检测逻辑在 src/compat.ts）——
@@ -778,7 +791,7 @@ body[data-mode="light"] .unsup-card { box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2)
   .btn, .icon-btn, .help-btn, .help-tip, .container, .container > *, body.anim .container > *,
   .status-dot, body.anim .status-dot.Running, .hero, .swatch, .seg, .bsg,
   input[type="range"], input[type="range"]::-webkit-slider-thumb,
-  .row input[type="checkbox"], .row input[type="checkbox"]::after,
+  input[type="checkbox"], input[type="checkbox"]::after,
   .preview .sentence, .status-bar, .model-info,
   .transcript-box, .disclaimer {
     transition: none !important; animation: none !important;
@@ -801,7 +814,7 @@ body[data-mode="light"] .unsup-card { box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2)
 
 /* 离线框里的错误行（手动端口填错时的反馈）：以前用了没有定义的类名，成功/失败长得一模一样 */
 .unsup-error {
-  color: var(--err, #dc2626);
+  color: var(--err);
   font-size: 12px;
   margin: 6px 0 0;
 }
@@ -831,7 +844,6 @@ body[data-mode="light"] .unsup-card { box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2)
 .log-line.error { color: #dc2626; }
 body[data-mode="dark"] .log-line.warn { color: #fbbf24; }
 body[data-mode="dark"] .log-line.error { color: #f87171; }
-.log-line .log-src { color: var(--text2); }
 .log-empty { color: var(--text2); font-style: italic; }
 
 /* 注：`.overlay-notice`（浮窗顶部常驻提示）的样式**不在这里** —— 悬浮字幕窗只加载

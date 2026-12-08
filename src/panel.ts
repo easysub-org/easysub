@@ -611,6 +611,14 @@ async function applyLang() {
   if (unsupportedExtensionHost) btnStart.title = tr('errMobileUnsupported');
   $('btnStopText').textContent = tr('btnStop');
   $('audioSource').textContent = tr('audioSource');
+  // 台账 X5：音源/导出格式两个下拉**没有关联的 <label>**（#audioSource 是 span），
+  // 可访问名只能来自 aria-label；它们却写死成英文（"audio source" / "export"），
+  // 中文界面下读屏把这两处念成英文。这里按语言刷新（与 searchInput 的既有做法一致）。
+  selSource.setAttribute('aria-label', tr('audioSource'));
+  $('exportFormat').setAttribute('aria-label', tr('exportLabel'));
+  // 台账 X7：页面标题也要跟着语言走 —— Web 版的浏览器标签页会一直显示"易字幕 Web"
+  //（扩展 popup 没有可见标题栏，同一条赋值对它无害）。
+  document.title = tr('webPageTitle');
   // 坑：sourceDesc 静态块已被音源下拉替换（#sourceDesc 元素不存在），
   // 此处必须同步删除旧赋值，否则 null.textContent 抛错会中断整个 applyLang
   // 坑：这三项必须走可选访问。纯 Web 版会把"当前标签页"选项从下拉里摘掉，
@@ -2149,8 +2157,52 @@ async function doStartCore(): Promise<void> {
   setHeroLoading(!IS_EXTENSION ? 'loadingModelWeb' : 'loadingModel');
 }
 
+/**
+ * 台账 X11：`role="radiogroup"` + `role="radio"` 的分段控件（翻译方向/时机/来源、
+ * 深浅模式、主题色板、叠层外观、面板底色，共 7 组 21 项）只绑了 onclick。
+ * ARIA 单选组的约定是**方向键在同组内移动并选中**；不实现的话读屏用户听到
+ * "单选按钮组 1/3"，按方向键却毫无反应（只能逐个 Tab + Enter）。
+ *
+ * 实现要点：
+ *   · 方向键/Home/End → 移动焦点并 `click()`：直接复用各组既有的 onclick
+ *     （切状态 + savePrefs + 实时推送），不重写任何业务逻辑；
+ *   · roving tabindex：初始把 aria-checked="true" 的那项设为 0、其余 -1；
+ *     焦点进组时再校正一次。**组里一个都没选中时保持全部默认可 Tab** ——
+ *     否则整组会失去 Tab 入口，比不实现更糟。
+ */
+function wireRadioGroups(): void {
+  document.querySelectorAll<HTMLElement>('[role="radiogroup"]').forEach((group) => {
+    const items = Array.from(group.querySelectorAll<HTMLElement>('[role="radio"]'));
+    if (!items.length) return;
+    const syncTabIndex = (active: HTMLElement) => {
+      for (const el of items) el.tabIndex = el === active ? 0 : -1;
+    };
+    const checked = items.find((el) => el.getAttribute('aria-checked') === 'true');
+    if (checked) syncTabIndex(checked);
+    group.addEventListener('focusin', (ev) => {
+      const el = ev.target as HTMLElement | null;
+      if (el && el.getAttribute('role') === 'radio') syncTabIndex(el);
+    });
+    group.addEventListener('keydown', (ev) => {
+      const idx = items.indexOf(ev.target as HTMLElement);
+      if (idx < 0) return;
+      let next = -1;
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') next = (idx + 1) % items.length;
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') next = (idx - 1 + items.length) % items.length;
+      else if (ev.key === 'Home') next = 0;
+      else if (ev.key === 'End') next = items.length - 1;
+      if (next < 0) return;
+      ev.preventDefault();          // 方向键不再滚动画布
+      const target = items[next];
+      target.focus();
+      target.click();               // 走各组既有的 onclick（选中 + 落库 + 推送）
+    });
+  });
+}
+
 wireLogs();   // 日志窗（默认关闭；点底部按钮展开）的接线
 wireTranslateApi();  // 翻译来源 + OpenAI 兼容 API 表单的接线
+wireRadioGroups();   // 分段控件的方向键/roving tabindex（台账 X11）
 
 export function triggerStart(): void { void doStart(); }
 btnStart.onclick = () => { void doStart(); };

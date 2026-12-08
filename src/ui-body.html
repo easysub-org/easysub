@@ -3,7 +3,7 @@
   <!-- —— A. 状态 Hero 卡：大状态词 + 会话计时 + 呼吸灯 —— -->
   <div class="hero Stopped" id="heroCard">
     <div class="hero-top">
-      <img src="logo.jpg" style="width:22px;height:22px;border-radius:6px;flex-shrink:0;">
+      <img src="logo.jpg" alt="" aria-hidden="true" style="width:22px;height:22px;border-radius:6px;flex-shrink:0;">
       <span class="hero-title" id="appTitle">易字幕 开发版本</span>
       <a href="https://github.com/easysub-org/easysub" target="_blank" style="display:flex;color:var(--text2);text-decoration:none;" title="GitHub">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/></svg>
@@ -17,7 +17,9 @@
     </div>
     <div class="hero-status">
       <span class="status-dot Stopped" id="statusDot"></span>
-      <span class="hero-state" id="statusWord">待命</span>
+      <!-- 台账 X9：面板所有瞬时状态都写进这两处（#statusWord / #modelStatus），
+           没有 aria-live 的话读屏用户在"启动失败/正在加载"时完全听不到反馈 -->
+      <span class="hero-state" id="statusWord" aria-live="polite">待命</span>
       <span class="hero-timer" id="sessionTimer">00:00</span>
     </div>
     <!-- 实时波形条：仅面板打开且 Running 时 rAF 重绘；canvas 宽度由 JS 按容器实际宽×dpr 设置 -->
@@ -437,7 +439,9 @@
     <div class="current-text" id="readyText">就绪</div>
   </div>
 
-  <div class="status-bar" id="modelStatus"></div>
+  <!-- 台账 X9：这是启动失败/加载中/错误**唯一**的文字出口（panel.ts 的 log() 直接写它），
+       必须让读屏播报，否则读屏用户点「开始」后遇到问题只看到"没反应" -->
+  <div class="status-bar" id="modelStatus" role="status" aria-live="polite"></div>
 
   <!-- 日志窗入口：默认不看日志；点了才在面板里弹出"窗中窗"（带复制全部/清空全部）。
        设计依据（用户原话）："加一个日志区记录所有日志，不过默认关闭，只有点击最下面的
@@ -674,4 +678,4 @@
   </div>
 
   <div class="disclaimer" id="disclaimer">字幕由模型识别，不保证准确</div>
-</div>
+
