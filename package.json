@@ -18,6 +18,7 @@
     "dev:web": "webpack --mode development --watch --env target=web",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-transform-types --test-isolation=none --test \"tests/*.test.mjs\"",
+    "test:cla": "node scripts/test-cla-workflow.mjs",
     "serve:web": "node scripts/serve-web.js"
   },
   "devDependencies": {

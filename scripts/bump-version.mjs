@@ -75,9 +75,22 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-function writeJson(file, obj, dryRun) {
-  const text = JSON.stringify(obj, null, 2) + '\n';
-  if (!dryRun) fs.writeFileSync(file, text);
+const toJsonText = (obj) => JSON.stringify(obj, null, 2) + '\n';
+
+/**
+ * 原子写：先写同目录临时文件，再 rename 覆盖。
+ * 为什么不用 writeFileSync 直接覆盖：写到一半崩掉会把 manifest.json 截成无效 JSON
+ * （扩展直接装不上）；rename 在同一文件系统内是原子的，读到的要么是旧文件、要么是新文件。
+ */
+function writeFileAtomic(file, text) {
+  const tmp = `${file}.tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* 临时文件可能还没建出来 */ }
+    throw e;
+  }
 }
 
 /** 把 version / version_name 写进 manifest，把 semver 写进 package.json。 */
@@ -90,19 +103,40 @@ export function applyVersion(parsed, { dryRun = false } = {}) {
   else delete manifest.version_name;               // 稳定版不留 version_name，免得和 number 打架
 
   // 让 version/version_name 挨在一起（可读性）；JSON.parse 保留键序，这里只做一次搬迁
+  let manifestOut = manifest;
   if (parsed.display) {
     const entries = Object.entries(manifest).filter(([k]) => k !== 'version_name');
     const at = entries.findIndex(([k]) => k === 'version');
     entries.splice(at + 1, 0, ['version_name', parsed.display]);
     const reordered = {};
     entries.forEach(([k, v]) => { reordered[k] = v; });
-    writeJson(MANIFEST, reordered, dryRun);
-  } else {
-    writeJson(MANIFEST, manifest, dryRun);
+    manifestOut = reordered;
   }
 
   pkg.version = parsed.semver;
-  writeJson(PKG, pkg, dryRun);
+
+  // 先把两份文本都算出来（序列化阶段的异常提前到任何写之前），再逐个原子替换。
+  // 跨两个文件的"全有或全无"做不到（第二个写失败时第一个已经换好，--check 能抓到），
+  // 但**单个文件**绝不会留下半截内容。
+  const manifestText = toJsonText(manifestOut);
+  const pkgText = toJsonText(pkg);
+  if (!dryRun) {
+    writeFileAtomic(MANIFEST, manifestText);
+    writeFileAtomic(PKG, pkgText);
+    // 回读校验：确认真的落到了我们读的那个文件上（软链/挂载/并发改写都在这里暴露，
+    // 而不是等发布物里版本号对不上才发现）。失败即由 main 转成非零退出。
+    const m2 = readJson(MANIFEST);
+    const p2 = readJson(PKG);
+    const bad = [];
+    if (m2.version !== parsed.numeric) bad.push(`manifest.json 读回 version="${m2.version}"，期望 "${parsed.numeric}"`);
+    if (parsed.display) {
+      if (m2.version_name !== parsed.display) bad.push(`manifest.json 读回 version_name="${m2.version_name}"，期望 "${parsed.display}"`);
+    } else if (m2.version_name !== undefined) {
+      bad.push(`manifest.json 仍残留 version_name="${m2.version_name}"`);
+    }
+    if (p2.version !== parsed.semver) bad.push(`package.json 读回 version="${p2.version}"，期望 "${parsed.semver}"`);
+    if (bad.length) throw new Error(`版本号回读校验失败：${bad.join('；')}`);
+  }
 
   return { manifest: parsed.numeric, versionName: parsed.display, packageVersion: parsed.semver };
 }
@@ -186,6 +220,20 @@ function main(argv) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === SELF) {
+/**
+ * 自执行守卫：两侧都取**真实路径**再比较。
+ *
+ * 坑（实测）：工作区经软链挂载时（例如 /tmp → /var/tmp 之类的临时副本、容器 bind-mount），
+ * `path.resolve(process.argv[1])` 是调用方写法、`SELF`（fileURLToPath(import.meta.url)）是真实
+ * 路径，二者字符串不等 → 脚本**静默什么都不做、退出码 0**：CI 步骤照样绿，但版本号根本没改。
+ * realpath 失败（文件已被删等）才退回 resolve，保证行为不比以前更差。
+ */
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const norm = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  return norm(process.argv[1]) === norm(SELF);
+}
+
+if (isMainModule()) {
   process.exit(main(process.argv));
 }

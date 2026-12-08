@@ -22,7 +22,17 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..', 'dist-web');
-const PORT = Number(process.argv[2]) || 8000;
+// 端口解析：显式区分"没给参数"与"给了非法值"。
+// 坑：`Number(argv[2]) || 8000` 会把 0（随机端口）也变成 8000；而 65536 / 8.5 / -1 会原样
+// 传进 listen —— listen 对这些值是**同步抛** ERR_SOCKET_BAD_PORT（不走 'error' 事件，
+// 下面那条 EADDRINUSE 提示根本接不到），用户只看到一段 Node 栈。
+const RAW_PORT = process.argv[2];
+const PORT = RAW_PORT === undefined ? 8000 : Number(RAW_PORT);
+if (RAW_PORT !== undefined && (String(RAW_PORT).trim() === ''
+  || !Number.isInteger(PORT) || PORT < 0 || PORT > 65535)) {
+  console.error(`端口 "${RAW_PORT}" 非法：只接受 0–65535 的整数（0 = 由系统分配随机端口）。`);
+  process.exit(1);
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -42,7 +52,9 @@ if (!fs.existsSync(path.join(ROOT, 'index.html'))) {
   process.exit(1);
 }
 
-const server = http.createServer((req, res) => {
+// 请求处理本体（抽出来是为了能整体包一层 try/catch：回调里同步抛错 = 进程级未捕获异常，
+// 一次坏请求就能把整个预览服务打挂 —— 例如重新构建产物时 existsSync/statSync 的竞态）。
+function serveStatic(req, res) {
   // 畸形百分号编码（如 /%）会让 decodeURIComponent 抛 URIError，%00 会让 path.join
   // 抛 ERR_INVALID_ARG_VALUE——两者不接住都会把 dev server 直接打挂。
   let urlPath;
@@ -110,12 +122,34 @@ const server = http.createServer((req, res) => {
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
         'Accept-Ranges': 'bytes',
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      pipeFile(filePath, res, { start, end });
       return;
     }
   }
   res.writeHead(200, headers);
-  fs.createReadStream(filePath).pipe(res);
+  pipeFile(filePath, res);
+}
+
+// 坑：readStream 的 'error' **不会**经由 pipe 转发给 res；没有监听器时它是进程级未捕获异常
+// （文件在 stat 之后被重建/删除、权限不足、EMFILE 都会命中）——一次坏请求就把服务打挂。
+function pipeFile(filePath, res, opts) {
+  const stream = opts ? fs.createReadStream(filePath, opts) : fs.createReadStream(filePath);
+  stream.on('error', (e) => {
+    console.error('[EasySub] 读取预览文件失败：', (e && e.message) || e);
+    if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.destroy();
+  });
+  stream.pipe(res);
+}
+
+const server = http.createServer((req, res) => {
+  try {
+    serveStatic(req, res);
+  } catch (e) {
+    console.error('[EasySub] 预览请求处理异常：', (e && e.message) || e);
+    if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    try { res.end('500 Internal Server Error'); } catch { /* 连接已断 */ }
+  }
 });
 
 // 坑：listen 失败（端口被别人占着 / 无权限绑定）走的是 'error' 事件；没有监听器时
@@ -131,6 +165,9 @@ server.on('error', (e) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`易字幕 Web 版预览： http://127.0.0.1:${PORT}/`);
+  // PORT=0 时由系统分配端口，日志要打真实端口（不能打 ":0"）
+  const addr = server.address();
+  const actual = addr && typeof addr === 'object' ? addr.port : PORT;
+  console.log(`易字幕 Web 版预览： http://127.0.0.1:${actual}/`);
   console.log('（已下发 COOP/COEP，页面处于跨源隔离，语音识别可直接启动）');
 });

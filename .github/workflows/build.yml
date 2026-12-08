@@ -62,6 +62,11 @@ jobs:
       - name: 单元测试（node --test）
         run: npm test
 
+      # CLA 机器人的逻辑测试：只在本地手跑等于没有，进 CI 才拦得住"未签 PR 被当已签"这类事故。
+      # 它从 cla.yml 抽出 github-script、喂假 GitHub API 跑 11 个场景，不联网、秒级完成。
+      - name: CLA 工作流逻辑测试
+        run: npm run test:cla
+
       - run: npm run build
 
       - name: 校验产物里的版本号（manifest=浏览器写法，面板=原始写法）

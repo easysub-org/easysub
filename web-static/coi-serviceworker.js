@@ -72,12 +72,22 @@ if (typeof window === 'undefined') {
 
   function reloadOnce(reason) {
     let n = 0;
-    try { n = Number(sessionStorage.getItem(RELOAD_KEY)) || 0; } catch { /* 隐私模式读不到 */ }
+    let storable = true;
+    try { n = Number(sessionStorage.getItem(RELOAD_KEY)) || 0; } catch { storable = false; /* 隐私模式读不到 */ }
     if (n >= MAX_RELOADS) {
       console.warn('[EasySub] 跨源隔离仍未生效，已停止自动刷新（' + reason + '）');
       return;
     }
-    try { sessionStorage.setItem(RELOAD_KEY, String(n + 1)); } catch { /* 同上 */ }
+    if (storable) {
+      try { sessionStorage.setItem(RELOAD_KEY, String(n + 1)); } catch { storable = false; }
+    }
+    // 坑：计数写不进去（Chrome "阻止所有 Cookie" 等策略下 sessionStorage 访问会抛）时，
+    // 上面的读取会让 n 永远是 0 —— 再 reload 就是**无限自动刷新**，页面永远在闪。
+    // 没有上限可依时宁可停在"未隔离 + 说明"的稳定态：打一条 warn 后放弃本次刷新。
+    if (!storable) {
+      console.warn('[EasySub] 无法记录刷新次数，已停止自动刷新（' + reason + '）');
+      return;
+    }
     window.location.reload();
   }
 
@@ -93,9 +103,13 @@ if (typeof window === 'undefined') {
     const script = document.currentScript;
     if (!script || !script.src) return;
 
-    // 已被 SW 控制却仍未隔离：说明本次导航的响应没走到 fetch 处理器（激活竞态）。
-    // 直接再刷一次即可——此时 SW 已 active 且已 claim，下一次导航必被接管。
-    if (navigator.serviceWorker.controller) { reloadOnce('already-controlled'); return; }
+    // 只有"被**我**控制"才说明本次导航的响应没走到我的 fetch 处理器（激活竞态），再刷一次即可；
+    // 若控制本页的是**同域根作用域的别的 SW**（自建站/PWA 常见：根 /sw.js 的 scope 覆盖本目录），
+    // 直接 return 会让下面的 register() 永不执行 → 本页永远进不了隔离态。别人的 SW 要照常注册：
+    // 我们的 scope 更窄，激活后会接管本页（下一次导航就带 COOP/COEP）。
+    const mine = navigator.serviceWorker.controller
+      && navigator.serviceWorker.controller.scriptURL === new URL(script.src, location.href).href;
+    if (mine) { reloadOnce('already-controlled'); return; }
 
     try {
       const reg = await navigator.serviceWorker.register(script.src, { scope: './' });

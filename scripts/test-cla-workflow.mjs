@@ -243,6 +243,12 @@ test('workflow_dispatch 手动重跑 → 用输入的 PR 号', async () => {
   assert.equal(w.calls.failed.length, 1, '手动重跑也该给出结论');
 });
 
+// 空用例集是"假绿"：以前 cases 为空时会打印 "0/0 通过" 并 exit 0。用例被挪走/改坏必须报错。
+if (cases.length === 0) {
+  console.error('没有用例：测试文件被改坏了？');
+  process.exit(1);
+}
+
 let failed = 0;
 for (const c of cases) {
   try {
