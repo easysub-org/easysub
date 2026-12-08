@@ -51,10 +51,14 @@ export class MicCapture {
   // 麦克风指示灯常亮、旧采集的 onChunk 继续往新会话里喂音频（幽灵采集，双重采集）。
   // 扩展悬浮窗靠"整页销毁"掩盖了这个竞态；Web 面板页是常驻宿主，它真实落地。
   private gen = 0;
+  // 上一次 release() 里 ctx.close() 的 promise（MC1）：close 是异步的，而 Chrome 单文档
+  // AudioContext 有数量上限。"快速停止→开始"若在旧上下文还没关完时就 new AudioContext()，
+  // 触顶会直接抛错（用户只看到泛化的"麦克风采集失败"）。start() 建新 ctx 前等它落地。
+  private closing: Promise<void> | null = null;
 
   constructor(opts: MicCaptureOptions) {
     this.opts = opts;
-  }  get isActive() { return this.active; }
+  }
 
   // 失败上报统一出口：面板侧的模态/状态栏可能被用户错过（popup 随焦点关闭、整页被
   // 浮窗盖住），控制台是排障的可靠出口——错误名（NotAllowedError/NotFoundError…）
@@ -74,7 +78,12 @@ export class MicCapture {
     this.active = false;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     if (this.node) { try { this.node.port.onmessage = null; this.node.disconnect(); } catch { /* 已断开 */ } this.node = null; }
-    if (this.ctx) { this.ctx.close().catch(() => {}); this.ctx = null; }
+    if (this.ctx) {
+      const closing = this.ctx.close().catch(() => {});
+      this.closing = closing;
+      void closing.finally(() => { if (this.closing === closing) this.closing = null; });
+      this.ctx = null;
+    }
     if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
   }
 
@@ -115,6 +124,14 @@ export class MicCapture {
       //   - Chrome：不抛，但同样打这条警告，且 16k 与设备原生（多为 48k）不一致时源节点
       //     究竟有没有重采样并无保证（静默出不了声）。
       // 用设备默认采样率最稳：16k 的契约改由**出块口**重采样兑现（见下面 onmessage）。
+      // MC1：先等上一次 release() 的 close() 真正落地，再建新上下文（见 closing 字段注释）。
+      const pendingClose = this.closing;
+      if (pendingClose) {
+        try { await pendingClose; } catch { /* 关闭失败不影响新建 */ }
+        if (this.closing === pendingClose) this.closing = null;
+        // await 之后必须复检：期间外部可能已 stop() 或又发起了新的 start()
+        if (stale()) { abandon(); return; }
+      }
       ctx = new AudioContext();
       const src = ctx.createMediaStreamSource(stream);
       await ctx.audioWorklet.addModule(resolveUrl('audio-worklet-processor.js'));
@@ -186,9 +203,17 @@ export class MicCapture {
       // （进去过一次非 running 分支后，它就把后续的 'running' 比较判成不可能）。
       const ctxState = () => actx.state as string;
       while (ctxState() !== 'running' && Date.now() < deadline) {
+        // MC3：竞速用的超时定时器必须清掉 —— 以前每轮都留一个悬挂定时器（最长 1.2s），
+        // resume() 先完成时它照样会在下一轮才触发。try/finally 保证两条路径都清理。
+        let waitTimer: any = null;
         try {
-          await Promise.race([actx.resume(), new Promise((r) => setTimeout(r, CTX_RESUME_WAIT_MS))]);
-        } catch { /* 被拒：下一轮重试，或最终按状态如实上报 */ }
+          await Promise.race([
+            actx.resume(),
+            new Promise((r) => { waitTimer = setTimeout(r, CTX_RESUME_WAIT_MS); }),
+          ]);
+        } catch { /* 被拒：下一轮重试，或最终按状态如实上报 */ } finally {
+          if (waitTimer) clearTimeout(waitTimer);
+        }
         if (this.ctx !== actx || !this.active) return; // 期间被 stop
         if (ctxState() === 'running') break;
         await new Promise((r) => setTimeout(r, 200));
