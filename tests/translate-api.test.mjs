@@ -1090,3 +1090,33 @@ test('T9/T10：配置切换清掉陈旧诊断；globalThis.fetch 只包裹一次
   assert.match(src, /let fetchWrapped = false;/, '需要 fetch 包裹守卫');
   assert.match(src, /if \(fetchWrapped\) \{ setupDone = true; return; \}/, 'setup 重试不能二次包裹 fetch');
 });
+
+test('P3-1：缺模型清队列前逐条记账，导入模型后能补回', (t) => {
+  const { engine, sent } = makeEngine();
+  t.after(() => stopEngine(engine));
+  engine.translateWarned = true;            // 模拟"本场缺模型"（A23 的永久态）
+  engine.sentenceSeq = 10;
+  engine.transQueue.push({ kind: 'final', seq: 8, text: 'eight', at: Date.now() });
+  engine.transQueue.push({ kind: 'backlog', seq: 9, text: 'nine', at: Date.now() });
+  engine.streamSlot = { text: 'old stream', seq: 7 };   // 旧句的中间态（不是当前句）
+
+  engine.pumpTranslate();                   // 缺模型分支：清空前应当逐条记账
+
+  assert.equal(engine.transQueue.length, 0, '队列照旧清空（不再往 worker 空跑）');
+  assert.equal(engine.streamSlot, null);
+  assert.equal(engine.gaveUpFinalBySeq.has(8), true, 'final 必须记账（否则永久缺译文）');
+  assert.equal(engine.gaveUpTextBySeq.get(8), 'eight');
+  assert.equal(engine.gaveUpFinalBySeq.has(9), true, 'backlog 必须记账');
+  assert.equal(engine.gaveUpFinalBySeq.has(7), true, '非当前句的流式中间态也要记账');
+  assert.equal(sent.filter((m) => m.type === 'TRANSLATE').length, 0, '缺模型期间不提交');
+
+  // 当前句的中间态不记（translateFinal 会给它记账）
+  engine.streamSlot = { text: 'current stream', seq: 10 };
+  engine.pumpTranslate();
+  assert.equal(engine.gaveUpFinalBySeq.has(10), false, '当前句交给 translateFinal 记账，避免重复');
+
+  // 导入模型 → 补投
+  engine.notifyTranslationModelImported();
+  assert.equal(engine.gaveUpFinalBySeq.size, 0, '恢复后放弃集合清空');
+  assert.ok(sent.filter((m) => m.type === 'TRANSLATE').length >= 1, '应当开始补投');
+});

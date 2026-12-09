@@ -801,6 +801,15 @@ export class AsrEngine {
     // 这些 seq 已在入队处/回包处记进"待补"账本（rememberMissedSentence），导入模型后
     // notifyTranslationModelImported → recoverGaveUp 会把它们重新排队。
     if (this.translateWarned) {
+      // P3-1：清空前**逐条记账**。缺模型时这些任务根本不会提交（也就没有 no-model 回包），
+      // 以前直接清空 → 它们永远进不了"待补"账本，导入模型后 recoverGaveUp 补不回来
+      // （表现为"缺模型期间说过的句子永久缺译文"）。rememberMissedSentence 内部有
+      // finalDoneBySeq 早退与容量修剪，这里不用再判重/钳制（容量由 recoverGaveUp 接管）。
+      for (const job of this.transQueue) this.rememberMissedSentence(job.seq, job.text);
+      // 当前句的流式中间态不记：translateFinal 会给这句记账（同句重复记也无害，但没必要）。
+      if (this.streamSlot && this.streamSlot.seq !== this.sentenceSeq) {
+        this.rememberMissedSentence(this.streamSlot.seq, this.streamSlot.text);
+      }
       this.transQueue.length = 0;
       this.streamSlot = null;
       return;

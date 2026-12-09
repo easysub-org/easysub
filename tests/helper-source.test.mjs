@@ -36,7 +36,11 @@ test.after(() => {
   else globalThis.WebSocket = realWebSocket;
 });
 
-const { HelperSource } = await import('../src/helper.ts');
+const {
+  HelperSource, HELPER_SAMPLE_RATE, loadHelperPreferredPort, saveHelperPreferredPort,
+  shouldFallbackToQuery,
+} = await import('../src/helper.ts');
+const platform = await import('../src/platform.ts');
 
 function makeSource() {
   const errors = [];
@@ -121,4 +125,71 @@ test('构造 WebSocket 抛错 → connect_failed（且不留下半开的 ws）',
     globalThis.WebSocket = RealFake;
   }
   assert.deepEqual(errors.map(e => e.code), ['connect_failed']);
+});
+
+// ================= P3-2 / P3-4b：助手音频采样率与端口兜底 =================
+test('P3-2：hello 的 sampleRate 只接受 [8000, 192000] 内的有限数', () => {
+  const { src } = makeSource();
+  src.start();
+  const ws = FakeWebSocket.instances[0];
+  ws.fireOpen();
+  const feed = (rate) => ws.onmessage?.({ data: JSON.stringify({ type: 'hello', sampleRate: rate }) });
+
+  feed(0.5);
+  assert.equal(src.sampleRate, HELPER_SAMPLE_RATE, '小数不能采用（resample 倍率会失控）');
+  feed(1e9);
+  assert.equal(src.sampleRate, HELPER_SAMPLE_RATE, '超大值回默认');
+  feed(-48000);
+  assert.equal(src.sampleRate, HELPER_SAMPLE_RATE, '负值回默认（以前会抛 RangeError）');
+  feed(Number.NaN);
+  assert.equal(src.sampleRate, HELPER_SAMPLE_RATE);
+  feed(48000);
+  assert.equal(src.sampleRate, 48000, '合法值照用');
+  feed(8000);
+  assert.equal(src.sampleRate, 8000, '下界合法');
+  feed(192000);
+  assert.equal(src.sampleRate, 192000, '上界合法');
+  src.stop();
+});
+
+test('P3-2：onPcm 抛错不会冒到 ws.onmessage（坏帧只丢一帧，不打断回调）', () => {
+  const src = new HelperSource({
+    port: 47831, token: 'tok', lang: 'zh_CN',
+    onPcm: () => { throw new Error('boom'); },
+    onError: () => {},
+    log: () => {},
+  });
+  src.start();
+  const ws = FakeWebSocket.instances[0];
+  ws.fireOpen();
+  const frame = new Float32Array([0.1, 0.2, 0.3, 0.4]).buffer;
+  assert.doesNotThrow(() => ws.onmessage?.({ data: frame }), '异常必须被吞掉（ws.onmessage 没有 try）');
+  src.stop();
+});
+
+test('P3-4b：storage 写失败时，手填端口仍能从内存读回（离线框预填不丢）', async (t) => {
+  const realGet = platform.storage.get;
+  const realSet = platform.storage.set;
+  t.after(() => { platform.storage.get = realGet; platform.storage.set = realSet; });
+  platform.storage.get = async () => ({});                       // 模拟 storage 里没有值
+  platform.storage.set = async () => { throw new Error('quota'); };   // 模拟写失败（隐私模式/配额）
+
+  await saveHelperPreferredPort(9011);        // 写失败，只留在内存
+  assert.equal(await loadHelperPreferredPort(), 9011, '必须回退到内存兜底（与 probeHelper 一致）');
+});
+
+test('P3-3：只有"头这条路确认不通/没读到头"才把令牌拼进 URL', () => {
+  // 网页版：没有头这条路（CORS 预检）→ 必须降级
+  assert.equal(shouldFallbackToQuery(null, false), true);
+  // 扩展版 + 头请求没拿到可用响应 → 降级
+  assert.equal(shouldFallbackToQuery(null, true), true);
+  assert.equal(shouldFallbackToQuery({ __status: 403 }, true), true);
+  // 新助手回显"读到了头" → 不降级（令牌不进 URL）
+  assert.equal(shouldFallbackToQuery({ tokenChecked: true }, true), false);
+  assert.equal(shouldFallbackToQuery({ tokenSource: 'header' }, true), false);
+  // 新助手回显"没读到头" → 降级
+  assert.equal(shouldFallbackToQuery({ tokenChecked: false }, true), true);
+  assert.equal(shouldFallbackToQuery({ tokenSource: 'query' }, true), true);
+  // 旧助手（合法响应但完全没有回显字段）→ 降级（兼容旧助手的唯一路径）
+  assert.equal(shouldFallbackToQuery({ app: 'easysub-helper', paired: false }, true), true);
 });

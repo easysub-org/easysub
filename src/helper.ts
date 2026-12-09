@@ -165,7 +165,10 @@ async function storedPort(): Promise<number | undefined> {
   try {
     const r = await storage.get(SESSION_KEY);
     const s = r?.[SESSION_KEY];
-    return s && typeof s.port === 'number' ? s.port : undefined;
+    // P3-4a：端口必须是 [1, 65535] 内的整数（与 helper-ports.helperPorts 同口径）——
+    // 旧数据/被手改的 storage 里可能是 0、小数或越界值，直接拿去探测只会白打一次请求。
+    const port = s?.port;
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : undefined;
   } catch {
     return undefined;
   }
@@ -182,6 +185,32 @@ async function storedPort(): Promise<number | undefined> {
 function tokenSeenByServer(d: any): boolean {
   if (!d || d.__status) return false;
   return d.tokenChecked === true || d.tokenSource === 'header' || d.paired === true;
+}
+
+/**
+ * P3-3：这次探测要不要把令牌**拼进 URL**（query 降级）。判定依据（尽量少让令牌进 URL）：
+ *   · 网页版：头这条路根本走不通（自定义头会触发 CORS 预检，助手没处理 OPTIONS）→ 必须降级；
+ *   · 扩展版 + 头请求**没拿到可用响应**（`viaHeader == null`，或被拒 `__status`）→ 降级；
+ *   · 扩展版 + 响应里**明确回显**了 `tokenChecked`/`tokenSource` 且表示"没读到头" → 降级
+ *     （新助手确认走的是 query 通道，这里降级是它自己要的）；
+ *   · 扩展版 + 拿到合法助手响应但**完全没有回显字段**（旧助手不认识这个头）→ 降级
+ *     （兼容旧助手的唯一路径；见文件顶部注释）。
+ * 换句话说：**只有服务端证明"它读到了头"才不降级**。
+ *
+ * 现状说明（核实过助手仓）：`easysub_helper/net/server.py` 的 `_token_from_request` **会**读
+ * `X-EasySub-Token`（先 query 后 header），但 `/api/pair/info` **不回显** tokenSource/tokenChecked。
+ * 所以令牌有效时靠 `paired: true` 走"服务端读到了"这条（不降级、URL 里没有令牌）；
+ * 令牌无效/未配对时仍会降级一次 —— 因为"旧助手忽略头"与"新助手读到但令牌无效"在客户端
+ * 无法区分，不降级就会让旧助手用户被误判成"没配过"。
+ * 彻底消除 URL 里的令牌需要助手仓回显 tokenChecked/tokenSource（跨仓改动）；届时这条判定
+ * 会自动生效（回显"header 已读"时不再降级）。
+ */
+export function shouldFallbackToQuery(viaHeader: any, extension: boolean): boolean {
+  if (!extension) return true;
+  if (!viaHeader || viaHeader.__status) return true;
+  const echoed = 'tokenChecked' in viaHeader || 'tokenSource' in viaHeader;
+  if (!echoed) return true;
+  return !(viaHeader.tokenChecked === true || viaHeader.tokenSource === 'header');
 }
 
 /**
@@ -208,16 +237,18 @@ async function probePort(port: number, token?: string): Promise<HelperInfo | nul
   let data = first;
   let tokenChecked = false;
   if (token) {
+    // 头探测的响应（只有扩展端会发；网页版没有这条路，见文件顶部注释）
+    let viaHeader: any = null;
     if (IS_EXTENSION) {
       // ① 请求头（新助手）：令牌不再出现在 URL 里
-      const viaHeader = await fetchJson(url, { headers: { [TOKEN_HEADER]: token } },
+      viaHeader = await fetchJson(url, { headers: { [TOKEN_HEADER]: token } },
         PROBE_TIMEOUT_MS).catch(() => null);
       if (tokenSeenByServer(viaHeader)) {
         data = viaHeader;
         tokenChecked = true;            // 只有真的问出来了才敢说"助手答了"
       }
     }
-    if (!tokenChecked) {
+    if (!tokenChecked && shouldFallbackToQuery(viaHeader, IS_EXTENSION)) {
       // ② 降级：旧助手只认 query；网页版也只能走这条（CORS 预检限制，见上方注释）。
       //    头已经成功过就绝不重复发 —— 避免每次探测都多一个请求。
       const viaQuery = await fetchJson(`${url}?token=${encodeURIComponent(token)}`, undefined,
@@ -288,7 +319,9 @@ let memoryPreferredPort: number | undefined;
 
 /** 读回用户手填并成功探到过的端口（离线框用它预填输入框）。 */
 export async function loadHelperPreferredPort(): Promise<number | undefined> {
-  return storedPreferredPort();
+  // P3-4b：与 probeHelper 的内存兜底一致 —— 隐私模式/配额导致 storage 写失败时，
+  // 手填端口只在内存里，这里不回退就会让离线框的预填值凭空消失。
+  return (await storedPreferredPort()) ?? memoryPreferredPort;
 }
 
 async function storedPreferredPort(): Promise<number | undefined> {
@@ -445,6 +478,8 @@ export class HelperSource {
   /** 这次连接是否**真的建立过**（onopen 过的）。用来区分"启动失败"与"运行中掉线"。 */
   private opened = false;
   private sampleRate = HELPER_SAMPLE_RATE;
+  /** P3-2：助手音频帧处理异常只警告一次（避免每帧刷屏）。 */
+  private pcmErrorWarned = false;
 
   constructor(opts: HelperSourceOptions) {
     this.opts = { ...opts };
@@ -524,9 +559,15 @@ export class HelperSource {
       let msg: any = null;
       try { msg = JSON.parse(data); } catch { return; }
       switch (msg?.type) {
-        case 'hello':
-          this.sampleRate = Number(msg.sampleRate) || HELPER_SAMPLE_RATE;
+        case 'hello': {
+          // P3-2：`||` 只挡 falsy —— 0.5 / 1e9 / 负数会一路传到 resample（放大倍率失控 → OOM，
+          // 负值还会抛 RangeError）。只接受 [8000, 192000] 内的有限数，否则回默认值。
+          const rate = Number(msg.sampleRate);
+          this.sampleRate = Number.isFinite(rate) && rate >= 8000 && rate <= 192000
+            ? rate
+            : HELPER_SAMPLE_RATE;
           break;
+        }
         case 'error': {
           // 优先用页面自己的 i18n 按稳定 code 渲染（助手带的 message 是桌面端语言的兜底）。
           // 例：助手窗口处于暂停 → code='paused' → 页面按自己的语言说"去助手窗口点启动"。
@@ -553,7 +594,16 @@ export class HelperSource {
       if (data.byteLength % 4 !== 0) return;      // f32le 帧长必须是 4 的倍数，坏帧直接丢
       const f32 = new Float32Array(data);
       if (!f32.length) return;
-      this.opts.onPcm(f32, this.sampleRate);
+      // P3-2：坏帧/下游异常不能冒到 ws.onmessage（那里没有 try）—— 一次异常就会打断整个
+      // 音频回调（表现为助手音源静默，控制台只有一条未捕获异常）。只警告一次，避免刷屏。
+      try {
+        this.opts.onPcm(f32, this.sampleRate);
+      } catch (e) {
+        if (!this.pcmErrorWarned) {
+          this.pcmErrorWarned = true;
+          console.warn('[EasySub] 助手音频帧处理异常（已忽略该帧）:', e);
+        }
+      }
       return;
     }
     // 其它（Blob 等）：正常路径不该出现，留痕便于排障

@@ -36,6 +36,16 @@ test('端口去重、非法值被忽略、顺序稳定', () => {
   assert.equal(ports[0], 8790);
 });
 
+test('P3-4a：端口必须是 [1, 65535] 的整数（小数/越界值不能进探测列表）', () => {
+  const ports = helperPorts([0.5, 70000, 65536, 65535, 1, 8790], false);
+  assert.ok(!ports.includes(0.5), '小数不是合法端口');
+  assert.ok(!ports.includes(70000), '越界值不是合法端口');
+  assert.ok(!ports.includes(65536), '上界之外');
+  assert.ok(ports.includes(65535), '上界 65535 合法');
+  assert.ok(ports.includes(1), '下界 1 合法');
+  assert.equal(ports[0], 65535, '合法优先端口仍排在最前（顺序不受过滤影响）');
+});
+
 test('quick 只探开头几个，full 扫满整个范围', () => {
   assert.equal(helperPorts(undefined, false).length, HELPER_PROBE_QUICK_PORTS + 1);
   assert.equal(helperPorts(undefined, true).length, HELPER_PORT_SCAN + 1);

@@ -35,7 +35,10 @@ export function helperPorts(
   const out: number[] = [];
   const list = Array.isArray(preferred) ? preferred : [preferred];
   for (const port of list) {
-    if (typeof port === 'number' && Number.isFinite(port) && port > 0 && !out.includes(port)) {
+    // P3-4a：端口必须是 [1, 65535] 内的整数。以前只判"有限正数"，0.5 / 70000 会被当成
+    // 候选端口塞进探测列表（白打请求，且 URL 里出现非法端口）。
+    if (typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535
+        && !out.includes(port)) {
       out.push(port);
     }
   }
