@@ -169,6 +169,11 @@ if (pairFromUrl) {
 // 顺序不能反——先发消息的话，面板收到时本窗的关闭流程可能已经走完，
 // 那条"帮我还原"的回复就没人执行了。
 window.addEventListener('pagehide', () => {
+  // 台账 P3-2：先把本窗从"置顶小壳"恢复成正常尺寸。刷新时新文档拿不到内存里的
+  // hostSizeBeforePin（=null），不在这里交还尺寸的话，置顶后按 F5 会整场停在 320×120；
+  // 关窗时 resize 无害，restorePinnedHost 对 null 自身有早退。顺序保持：本窗尺寸 →
+  // opener 几何 → __subtitle_closed。
+  restorePinnedHost();
   const host = window.opener as Window | null;
   if (hostRestoreRect && host && !host.closed) {
     try { applyHostRect(host, hostRestoreRect); } catch { /* 跨源/已禁止 */ }

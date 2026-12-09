@@ -199,7 +199,8 @@ async function parkPanelWindowCore(restoreOverride?: ParkRect): Promise<void> {
     webNoteWarning = warnKey;
     void getLang().then((lang) => {
       const text = tSync(lang, warnKey);
-      emitLog(text);
+      // 台账 P3-5c：面板侧提示标记来源为 panel（默认 engine 会把它们混进引擎日志）
+      emitLog(text, 'warn', 'panel');
       // 单行日志区会被引擎日志立刻冲掉；常驻说明区才是用户读得到的位置
       const note = document.getElementById('webNote');
       if (note) { note.textContent = text; note.style.borderColor = '#f0a020'; }
@@ -310,7 +311,8 @@ function openSubtitleWindow(): Window | null {
     webNoteWarning = 'webPopupBlocked';
     void getLang().then((lang) => {
       const text = tSync(lang, 'webPopupBlocked');
-      emitLog(text);
+      // 台账 P3-5c：面板侧提示标记来源为 panel（默认 engine 会把它们混进引擎日志）
+      emitLog(text, 'warn', 'panel');
       const note = document.getElementById('webNote');
       if (note) { note.textContent = text; note.style.borderColor = '#f0a020'; }
     }).catch(() => {});
@@ -356,7 +358,8 @@ setPeerLostHandler(() => {
   // 只有会话真的在跑才收尾：空闲时浮窗失联（用户自己导航走了）不该报"识别已停止"
   if (!isSessionActive()) return;
   stopSession();
-  void getLang().then((lang) => emitLog(tSync(lang, 'webSubtitleLost'))).catch(() => {});
+  // 台账 P3-5c：面板侧提示标记来源为 panel（默认 engine 会把它们混进引擎日志）
+  void getLang().then((lang) => emitLog(tSync(lang, 'webSubtitleLost'), 'warn', 'panel')).catch(() => {});
 });
 
 // —— 会话生命周期钩子（面板窗口几何 + 字幕浮窗开关）——
@@ -575,15 +578,18 @@ function readinessReason(): string | null {
 function renderReadinessHint(reason: string | null, lang: string) {
   const note = document.getElementById('webNote');
   if (!note) return;
-  // 一次性故障原因优先：语言切换时按当前语言重译，而不是被"模型提示"覆盖掉（U6）
-  if (webNoteWarning) {
-    note.textContent = tSync(lang, webNoteWarning);
+  // 台账 P3-4：**环境 blocker 优先**于一次性警告。未隔离/非安全上下文时页面根本跑不起来，
+  // 这时被"浮窗被拦/让位失败"顶掉主因会把用户引向错误排查方向；warning 保留在
+  // webNoteWarning 里，等 reason 消除后（环境修好）再显示。
+  if (reason) {
+    note.textContent = tSync(lang, reason);
     note.style.borderColor = '#f0a020';
     note.style.color = 'var(--text)';
     return;
   }
-  if (reason) {
-    note.textContent = tSync(lang, reason);
+  // 一次性故障原因：语言切换时按当前语言重译，而不是被"模型提示"覆盖掉（U6）
+  if (webNoteWarning) {
+    note.textContent = tSync(lang, webNoteWarning);
     note.style.borderColor = '#f0a020';
     note.style.color = 'var(--text)';
     return;

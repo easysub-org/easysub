@@ -389,6 +389,9 @@ export class Overlay {
     // 延迟读数同样属于上一场：清掉并收起指示灯，等新会话的 LATENCY_UPDATE 再填充。
     this._lastLatencyMs = null;
     if (this.latencyWrap) this.latencyWrap.style.display = 'none';
+    // 台账 P3-3：回看面板若正展开，清数据后必须重画 —— 否则新会话起点时面板里仍列着
+    // 上一场的句子（DOM 只在 openReview/setLanguage 时刷新）。未展开就不动。
+    if (this.reviewOpen) this.renderReviewPanel();
   }
 
   /** 运行时语言切换（面板切语言后经宿主扇出）：刷新叠层内所有静态文案。

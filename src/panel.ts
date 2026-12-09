@@ -1380,8 +1380,12 @@ function buildExport(): { name: string; content: string; mime: string } {
     entries.forEach((e, i) => {
       const start = starts[i];
       const next = starts[i + 1];
-      // 下一条起点更近就用它收尾；没有下一条/起点不递增（同一时刻的条目）时退回 +2s
-      const end = Math.min(start + 2, next !== undefined && next > start ? next : start + 2);
+      // 台账 P3-5a：同一起点（next === start）也要用 next 收尾 —— 旧判据 `next > start`
+      // 会退回 start+2，与下一条完全重叠。0 时长 cue 部分播放器会丢弃，故抬到 start+0.1；
+      // 下一条起点更远时仍按最长 +2s 截断；起点不递增（next < start）才退回 +2s。
+      const end = next !== undefined && next >= start
+        ? Math.min(start + 2, Math.max(next, start + 0.1))
+        : start + 2;
       blocks.push(`${i + 1}\n${fmtClockMmm(start)} --> ${fmtClockMmm(end)}\n${e.text}${withTr && e.tr ? '\n' + e.tr : ''}\n`);
     });
     return { name: `easysub-${stamp()}.srt`, mime: 'text/plain', content: blocks.join('\n') };
@@ -1592,6 +1596,15 @@ function visibleLogs(): PanelLog[] {
 function renderLogs(): void {
   const list = $opt('logList');
   if (!list) return;
+  // 台账 P3-1：整表重建必须作废"本帧待追加"队列（与 clearLogs 同一写法）。否则同帧已入队、
+  // 还没被 rAF 刷出的条目会在重建后被 appendLogRows 再追加一遍 —— 同一行出现两次、
+  // logCount 与可见行数不一致。切筛选/切语言/GET_LOGS 回包重渲都会走到这里。
+  logPending = [];
+  if (logRaf) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(logRaf);
+    else clearTimeout(logRaf);
+    logRaf = 0;
+  }
   const rows = visibleLogs();
   // 独立审查 B7：以前每次渲染都重建全部节点并无条件滚到底 —— 用户想往上翻历史会被每条新
   // 日志拽回底部（新的还在实时追加），刚做的文本选择也被清掉。现在：本来就贴着底部才跟随，
@@ -3311,7 +3324,7 @@ function escapeHtml(s: string): string {
   d.textContent = s; return d.innerHTML;
 }
 
-loadPrefs().then(initRangeFills); // storage 值写回滑杆后再刷填充色
+loadPrefs().then(initRangeFills).catch(() => {}); // storage 值写回滑杆后再刷填充色
 refreshTranslateStatus(); // 独立于 prefs，直接查 IndexedDB 模型安装状态
 // 台账 P2 同类（与 P5 同一个根因）：读历史失败（扩展上下文失效/配额异常）时不能变成
 // 未处理的 rejection；同时必须把"装载完成"标记立起来，否则 pendingTranscript 会无限增长。

@@ -38,6 +38,12 @@ interface PageAudioState {
    *  attachedCount 只增不减（SPA 反复换播放器时 CPU/内存缓增）。
    *  可选：跨注入共享下来的旧 state 可能没有这个字段，访问处一律用 `||= new Set()` 迁移。 */
   sourceNodes?: Set<{ el: HTMLMediaElement; source: MediaElementAudioSourceNode }>;
+  /** 已回收过、**不可复活**的媒体元素：createMediaElementSource 对每个元素只能调用一次，
+   *  源节点一旦 disconnect 就再也接不回来（重连没有意义，再调 createMediaElementSource 只会抛）。
+   *  attach 据此直接跳过，避免每次 scan 都为同一个元素打一条失败 diag。
+   *  WeakSet：不持有元素引用（元素仍可被回收）。
+   *  可选：跨注入共享下来的旧 state 可能没有这个字段，访问处用 `||= new WeakSet()` 迁移。 */
+  unrevivable?: WeakSet<HTMLMediaElement>;
   /** 已接入元素的**累计**计数（只增，供 diag 对照"当前还挂着几个"——当前数量看
    *  sourceNodes.size；台账 PA2 删掉了只写不读的 `elements: WeakSet` 死字段）。 */
   attachedCount: number;
@@ -65,6 +71,7 @@ function createState(): PageAudioState {
     workletReady: false,
     graphs: new WeakMap(),
     sourceNodes: new Set(),
+    unrevivable: new WeakSet(),
     attachedCount: 0,
     mix: null,
     tap: null,
@@ -203,7 +210,9 @@ function onFrame(e: MessageEvent): void {
 }
 
 async function attach(el: HTMLMediaElement): Promise<void> {
-  if (!state.running || state.graphs.has(el)) return;
+  // 已回收过的元素不可复活（见 reclaimDetached）：直接跳过，别每次都白跑一遍
+  // ensureContext + 抛异常 + 打 diag。
+  if (!state.running || state.graphs.has(el) || (state.unrevivable ||= new WeakSet()).has(el)) return;
   const ctx = await ensureContext();
   if (!ctx || !state.workletReady || state.graphs.has(el)) return;
   try {
@@ -227,14 +236,28 @@ async function attach(el: HTMLMediaElement): Promise<void> {
  * 回收"已经被页面移除"的元素所对应的源节点（PA1）。
  * createMediaElementSource 是永久改道，元素离开 DOM 后不会再出声，但混音总线仍强引用它的
  * 源节点 → 媒体元素与解码器一起泄漏（SPA 反复换播放器时音频图只增不减）。
- * **只断开已离开页面的元素**：仍在页面里的必须保持连接，否则本页第二次开始就接不回来了
- * （每元素只能 createMediaElementSource 一次）。AudioContext 本身不动 —— 它是复用的。
+ * **只断开已离开页面的元素**：仍在页面里的必须保持连接。AudioContext 本身不动 —— 它是复用的。
+ *
+ * P2-2：回收时必须**同时删掉 state.graphs 的条目**，并把元素记进 `unrevivable`。
+ * 不可逆语义（务必看清）：`createMediaElementSource()` 对每个元素只能成功一次，源节点
+ * disconnect 之后**没有任何 API 能把它接回去**，再调一次只会抛
+ * "HTMLMediaElement already connected previously to a different MediaElementSourceNode"。
+ * 于是：
+ *   · 不删 graphs → 同一元素被 SPA 临时摘出 DOM 又插回时，attach 会被 `graphs.has(el)`
+ *     早退，元素从此**永久静音**（比泄漏更糟）；
+ *   · 删了 graphs → 元素插回后 attach 会重新尝试 createMediaElementSource，必抛，
+ *     由 attach 的 catch 兜住（只打一条 diag）——这是可接受的降级；
+ *   · 记进 unrevivable → 连那条 diag 也不再重复，并把"该元素这辈子不可再接入"写进状态。
  */
 function reclaimDetached(): void {
   const nodes = (state.sourceNodes ||= new Set());
+  const unrevivable = (state.unrevivable ||= new WeakSet());
   for (const entry of nodes) {
     if (entry.el.isConnected) continue;
     try { entry.source.disconnect(); } catch { /* 已断开 / 上下文已关闭 */ }
+    // 图记录也要摘掉：否则元素插回 DOM 后 attach 会因 has(el) 早退 → 永久静音
+    state.graphs.delete(entry.el);
+    unrevivable.add(entry.el);
     nodes.delete(entry);
   }
 }

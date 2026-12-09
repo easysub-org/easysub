@@ -1565,6 +1565,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendToTab(captureTabId, { type: 'OVERLAY_TOGGLE', visible: msg.visible });
       }
     } else {
+      // P2-1：**没有会话时不要真的开/关悬浮窗**。面板对这个勾选的承诺是"未启动会话时只是
+      // 保存，下次开始识别时生效"（panel.ts 的 overlaySavedOffline 提示），而这里以前在
+      // captureTabId == null 时无条件 openFloating() —— 空闲时勾一下就会凭空弹出一个没有任何
+      // 内容的空浮窗（取消勾选还会再走一次程序性关窗）。只有会话在跑时，这个勾选才有
+      // "立刻显示/隐藏字幕"的语义；非运行态直接返回，什么都不做。
+      if (pipelineStatus !== 'Running') return;
       // 非 tab 音源（系统音频/麦克风/桌面助手）没有可注入的叠层，唯一显示端就是悬浮窗：
       // 这个勾选框必须真的能开关它，否则就是"点了没反应"（独立审查 M1）。
       // **例外：mic 会话不能关**（复核 P2-8）—— 浮窗就是麦克风的采集端，关窗会被
