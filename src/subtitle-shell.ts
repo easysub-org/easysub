@@ -277,15 +277,26 @@ export class SubtitleShell {
       width: Math.max(360, Math.round(window.outerWidth)),
       height: Math.max(120, Math.round(window.outerHeight)),
     });
-    this.copyStylesTo(w);
+    // 台账 P3-3：requestWindow 一返回就登记 pipWin + pagehide，**再**做可能抛错的
+    // copyStylesTo/append。以前先 copyStylesTo 后登记，中途抛错（用户刚关掉 PiP 窗、
+    // 浏览器拒绝访问 document）会留下 pipWin=null 的空白画中画：exitPip() 直接早退、
+    // pagehide 没挂上，无法被应用收尾，再点置顶还会再开一个。
     this.pipWin = w;
-    w.document.body.append(this.pipRoot);
     w.addEventListener('pagehide', this.onPipHide);
-    this.overlay.refreshFillLayout();   // 画中画里的可用高度与主窗不同，重算居中/贴底
-    this.updatePinButton();
-    // 坑：画中画窗口不能比 opener 活得久——原窗口必须存活，无法"关掉"。
-    // 置顶成功后把它藏起来（扩展侧最小化进任务栏），桌面上就只剩置顶的字幕画中画窗口。
-    this.opts.onPinned?.();
+    try {
+      this.copyStylesTo(w);
+      w.document.body.append(this.pipRoot);
+      this.overlay.refreshFillLayout();   // 画中画里的可用高度与主窗不同，重算居中/贴底
+      this.updatePinButton();
+      // 坑：画中画窗口不能比 opener 活得久——原窗口必须存活，无法"关掉"。
+      // 置顶成功后把它藏起来（扩展侧最小化进任务栏），桌面上就只剩置顶的字幕画中画窗口。
+      this.opts.onPinned?.();
+    } catch (e) {
+      // 收尾统一走 exitPip：移除 pagehide 监听、关闭这个 PiP 窗、把 pipRoot 搬回主文档、
+      // 清 pipWin 并恢复按钮/宿主窗口。先 exitPip 再提示，避免"已置顶"的按钮态残留。
+      try { this.exitPip(); } catch { /* PiP 文档已销毁：exitPip 内部的 try/catch 已兜底 */ }
+      this.notifyPinFailed(e);
+    }
   }
 
   private persistFontSize() {

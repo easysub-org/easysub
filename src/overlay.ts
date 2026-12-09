@@ -118,6 +118,9 @@ export class Overlay {
     lastDx: number; lastDy: number;
   } | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 位置/尺寸持久化的 ResizeObserver（台账 P2-2）。必须持有引用并在 destroy 里 disconnect：
+   *  它强引用被观察的元素，摘掉 DOM 后若不断开，observer 与整棵叠层子树都无法回收。 */
+  private ro: ResizeObserver | null = null;
 
   constructor(options: OverlayOptions = {}) {
     this.storageKey = options.storageKey || 'tmspeech_overlay';
@@ -349,11 +352,18 @@ export class Overlay {
         if (px(d.height)) this.overlay.style.height = d.height;
       }).catch(() => {});   // 台账 O5：位置读不到就停在默认位，不抛未处理 rejection
 
-      new ResizeObserver(() => this.scheduleSave()).observe(overlay);
+      // 台账 P2-2：先断开可能残留的旧 observer（create 被重复调用时），再持有新引用。
+      this.ro?.disconnect();
+      this.ro = new ResizeObserver(() => this.scheduleSave());
+      this.ro.observe(overlay);
     }
   }
 
   destroy() {
+    // 台账 P2-2：observer 强引用被观察元素，必须先断开再摘 DOM —— 否则每次
+    // OVERLAY_TOGGLE 的 hide/show 都会泄漏一份 observer + 整棵叠层子树。
+    this.ro?.disconnect();
+    this.ro = null;
     if (!this.overlay) return;
     this.overlay.remove();
     this.overlay = null; this.prevEl = null; this.textEl = null; this.lockBtn = null;
