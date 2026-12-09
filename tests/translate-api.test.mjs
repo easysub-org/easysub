@@ -456,9 +456,8 @@ test('A6：已交付定稿的句子不再重复进 backlog（旧守卫拿译文�
   // 占住在途槽：否则 pumpTranslate 会立刻把刚入队的任务取走，队列状态就观察不到了
   engine.inFlight = { kind: 'stream', seq: 99, text: 'busy', origin: 'stream' };
   engine.finalDoneBySeq.add(5);
-  // 旧实现比的是 `bestBySeq.get(seq) === normalizeForTranslate(text)`：左边是**译文**、
-  // 右边是规范化**原文**，除"模型原样回显"外永不相等 → 守卫恒不成立。
-  engine.bestBySeq.set(5, '已经交付的译文');
+  // 旧实现比的是"存下来的译文 === 规范化后的原文"（译文与原文除"模型原样回显"外永不相等，
+  // 守卫恒不成立）；现在只按 finalDoneBySeq 判。P3-5 之后那个死状态已删除。
   engine.translateBacklog(5, '原句');
   assert.deepEqual(engine.transQueue, [], '定稿已交付的句子不该再补译（旧守卫恒不成立，会重复入队）');
   // 队列里已有同 seq 的 final 时也不加 backlog（它一定会先把定稿交付掉）
@@ -536,23 +535,22 @@ test('T1 回包对账：来源 / gen / kind 三道门丢弃脏回包，对得上
   // ① 来源不是当前 worker（worker 重建/换代后旧实例的迟到回包）
   engine.handleWorkerMessage(reply(), { postMessage() {} });
   assert.equal(engine.inFlight?.seq, 3, '来源不符的回包不能结算在途任务');
-  assert.equal(engine.bestBySeq.has(3), false);
+  assert.equal(engine.finalDoneBySeq.has(3), false, '脏回包不能冒充定稿已交付');
 
   // ② gen 不匹配（跨会话撞号 / 看门狗放弃后才到的回包）
   engine.handleWorkerMessage(reply({ gen: gen + 1 }));
   assert.equal(engine.inFlight?.seq, 3, 'gen 不符的回包不能结算在途任务');
-  assert.equal(engine.bestBySeq.has(3), false);
+  assert.equal(engine.finalDoneBySeq.has(3), false, 'gen 不符的回包不能冒充定稿已交付');
 
   // ③ kind 不匹配：同句同代的 stream 回包不能顶替在途的 final（半截译文当定稿）
   engine.handleWorkerMessage(reply({ kind: 'stream' }));
   assert.equal(engine.inFlight?.kind, 'final', 'kind 不符的回包不能结算在途任务');
-  assert.equal(engine.bestBySeq.has(3), false);
+  assert.equal(engine.finalDoneBySeq.has(3), false, 'kind 不符的回包不能冒充定稿已交付');
 
   // ④ 三道门都对得上：必须采用并交付
   engine.handleWorkerMessage(reply());
   assert.equal(engine.inFlight, null);
   assert.equal(engine.translateWatchdog, null, '采用回包后必须清掉看门狗（否则 75s 后会误放弃新的在途任务）');
-  assert.equal(engine.bestBySeq.get(3), '译文');
   assert.equal(engine.finalDoneBySeq.has(3), true, '定稿交付后要记账（backlog 去重依赖它）');
   assert.equal(engine.translateBackoffMs, 500);
 });
@@ -576,7 +574,6 @@ test('T1 看门狗到期：旧回包被丢弃、任务回 origin 通道、transG
 
   // 迟到的旧回包（gen 已过期）：即使 seq/kind 都对，也必须被丢弃
   engine.handleWorkerMessage({ type: 'TRANSLATION', seq: 5, gen: genBefore, kind: 'final', ok: true, text: '迟到译文' });
-  assert.equal(engine.bestBySeq.has(5), false, '过期回包不能写 bestBySeq');
   assert.equal(engine.finalDoneBySeq.has(5), false, '过期回包不能冒充定稿已交付');
 });
 
@@ -767,7 +764,7 @@ function failSeqOnce(engine, seq, kind = 'final') {
   return failOnce;
 }
 
-// A11 的背景：A7 把放弃判据改成"自首次失败起 60s"，但 dropStaleBest 又按句龄清理失败时钟
+// A11 的背景：A7 把放弃判据改成"自首次失败起 60s"，但当时还有一处按句龄清理失败时钟的逻辑
 // （minAlive = sentenceSeq - BACKLOG_MAX - 2）。语速快时（句间隔 < 6s）时钟在 60s 到点前就被删，
 // 每次失败都从 now 重新计时 → 判据退化成"12 次上限"，超时型失败下一条病句能占着在途槽很久。
 test('A11：快语速下失败时钟不被句龄清理，60s 时间窗仍然生效', (t) => {
@@ -1119,4 +1116,49 @@ test('P3-1：缺模型清队列前逐条记账，导入模型后能补回', (t) 
   engine.notifyTranslationModelImported();
   assert.equal(engine.gaveUpFinalBySeq.size, 0, '恢复后放弃集合清空');
   assert.ok(sent.filter((m) => m.type === 'TRANSLATE').length >= 1, '应当开始补投');
+});
+
+// ================= P2-1 / P3-7：引擎侧两项 =================
+test('P2-1：缺模型时全句定稿原文覆盖半截流式文本（补投不投前缀）', (t) => {
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+  const seq = engine.sentenceSeq;
+  // 句中：半截流式任务先跑，回包是 no-model（键表查询很快，几毫秒就回来）
+  engine.streamSlot = { text: '半截', seq };
+  engine.pumpTranslate();
+  assert.equal(engine.inFlight?.kind, 'stream', '前提：在途的是一条流式任务');
+  engine.handleWorkerMessage({
+    type: 'TRANSLATION', seq, gen: engine.transGen, kind: 'stream',
+    ok: false, reason: 'no-model', error: null, text: null,
+  });
+  assert.equal(engine.translateWarned, true);
+  assert.equal(engine.gaveUpTextBySeq.get(seq), '半截', '前提：no-model 回包先用半截文本记了账');
+
+  // 句子结束：定稿原文必须覆盖那半截（否则 recoverGaveUp 补投的是前缀，还按定稿交付）
+  engine.translateFinal('全句');
+  assert.equal(engine.gaveUpTextBySeq.get(seq), '全句',
+    'gaveUpFinalBySeq 早退不能挡住缺模型时的记账（P2-1）');
+  assert.equal(engine.transQueue.length, 0, '缺模型期间不往 worker 送');
+});
+
+test('P3-7：第二次测试先结算上一次，旧 120s 定时器不会误伤新测试', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { engine } = makeEngine();
+  t.after(() => stopEngine(engine));
+
+  const p1 = engine.testTranslate('one', 'auto');
+  const p2 = engine.testTranslate('two', 'auto');   // 重入：应先把 p1 结算成 superseded
+
+  const r1 = await Promise.race([p1, Promise.resolve('PENDING')]);
+  assert.notEqual(r1, 'PENDING', '第一次测试必须被结算（否则它的 Promise 永远悬着）');
+  assert.equal(r1.ok, false);
+  assert.equal(r1.error, 'superseded');
+
+  // 新测试的定时器仍然有效：推进 120s 只结算**一次**（第二次测试）
+  t.mock.timers.tick(120000);
+  const r2 = await p2;
+  assert.equal(r2.ok, false);
+  assert.equal(r2.error, 'timeout');
+  assert.equal(engine.translateTestResolver, null, '结算后 resolver 清空');
+  assert.equal(engine.translateTestTimer, null, '结算后定时器清空');
 });

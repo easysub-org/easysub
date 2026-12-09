@@ -143,3 +143,16 @@ test('pickInputRate → resample 的端到端长度（48k×960 → 320；16k 原
   const buf16 = constant(960);
   assert.equal(resample(buf16, pickInputRate(undefined), HZ16), buf16);
 });
+
+// ================= P3-6：升采样截止频率不能越过 Nyquist =================
+test('P3-6：8k→16k 升采样时高频不被放大（RMS 比值在 [0.7, 1.1]）', () => {
+  // 旧实现 cutoff = 0.45 / ratio = 0.9（ratio=0.5）→ 截止点在 Nyquist 之上，高频反而被
+  // 抬起来（实测 ratio=0.5 时 +3.1dB）。夹到 0.5 之后升采样是平的（RMS 比值 ≈ 1）。
+  const n = 8000;                        // 1 秒 @8k
+  const src = sine(n, 2000, 8000);       // 2 kHz，低于 4k Nyquist
+  const out = resample(src, 8000, 16000);
+  assert.equal(out.length, 16000, '长度翻倍');
+  const ratio = rms(out, 200, out.length - 200) / rms(src, 100, src.length - 100);
+  assert.ok(ratio >= 0.7 && ratio <= 1.1,
+    `升采样后 RMS 比值应在 [0.7, 1.1]（旧实现会 >1.4），实际 ${ratio.toFixed(3)}`);
+});

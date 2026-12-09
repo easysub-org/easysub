@@ -165,9 +165,9 @@ export class AsrEngine {
   private translateBackoffMs = 500;
   private translateNextAttemptAt = 0;
   /**
-   * **已交付过定稿**的句号集合（盲审 S2）。不能用 `bestBySeq` 判断"这句翻完了" ——
-   * 流式半截也会写进 `bestBySeq`，于是看门狗放弃 final 之后，backlog 兜底会被静默抑制，
-   * 该句**永远没有定稿译文**（显示与落库都缺）。这里按"定稿是否真的交付过"来判。
+   * **已交付过定稿**的句号集合（盲审 S2）：backlog 兜底与重投都按"定稿是否真的交付过"判 ——
+   * 不能用"有没有中间态译文"来代替（流式半截不算定稿，否则看门狗放弃 final 之后该句
+   * **永远没有定稿译文**：显示与落库都缺）。
    */
   private finalDoneBySeq = new Set<number>();
   /** 已耗尽重试次数的句号：不再自动重投，避免确定性失败永久占用在途槽。 */
@@ -220,7 +220,6 @@ export class AsrEngine {
   private lastFinalTexts = new Map<number, string>();
   private transQueue: TransJob[] = [];
   private streamSlot: { text: string; seq: number; attempts?: number } | null = null;
-  private bestBySeq = new Map<number, string>();
   // backlog 上限：极端慢速下最多积压这些句的补译，防内存无界增长。
   private static readonly BACKLOG_MAX = 8;
   // 会话代次：随请求下发给 worker 并原样回传，对账时校验。
@@ -620,7 +619,7 @@ export class AsrEngine {
     // 旧实现会因"中间态过期"把它整个丢掉，且不再补翻——该句译文永久丢失。
     // 现在把它的"最终文本"以最低优先级（backlog）排队补翻。
     if (seq - 1 >= 1 && !this.finalDoneBySeq.has(seq - 1)) {
-      // 判据是**定稿是否交付过**（不是 bestBySeq：流式半截也在里面，会把兜底抑制掉 —— 盲审 S2）
+      // 判据是**定稿是否交付过**（流式中间态不算定稿，否则会把兜底抑制掉 —— 盲审 S2）
       const prevFinal = this.lastFinalTexts.get(seq - 1);
       // 恢复原样（用户要求"调度完全一致"）：这里就是**先补 backlog**，与加此功能之前逐字相同。
       // （盲审提过"backlog 可能抢占当前句 final"，但那属于原有设计的取舍，不由我改。）
@@ -638,13 +637,6 @@ export class AsrEngine {
   }
 
   // ================= 翻译 =================
-
-  private dropStaleBest() {
-    const minAlive = this.sentenceSeq - AsrEngine.BACKLOG_MAX - 2;
-    for (const k of this.bestBySeq.keys()) {
-      if (k < minAlive) this.bestBySeq.delete(k);
-    }
-  }
 
   private createTranslateWorker() {
     this.translateWorker = new Worker(this.resolveUrl('translation-worker.js'));
@@ -723,23 +715,21 @@ export class AsrEngine {
   }
 
   // 一条翻译请求完成：按优先级语义交付结果。
-  //   - FINAL：定稿译文写 bestBySeq 并立即下发（SENTENCE_DONE 之后显示端都在等它）；
+  //   - FINAL：定稿译文立即下发并记进 finalDoneBySeq（SENTENCE_DONE 之后显示端都在等它）；
   //   - STREAM：中间态译文只在"该句尚未定稿"时下发，且绝不覆盖更优的定稿；
-  //   - BACKLOG：以往句的补译定稿，写 bestBySeq + 下发，顺序无所谓。
+  //   - BACKLOG：以往句的补译定稿，下发 + 记进 finalDoneBySeq，顺序无所谓。
   private onTranslationResult(job: { kind: 'final' | 'stream'; seq: number; text: string; attempts?: number;
                                      origin: 'final' | 'stream' | 'backlog' }, m: any) {
     if (Array.isArray(m.ignored) && m.ignored.length && !this.translateIgnoredWarned) {
       this.translateIgnoredWarned = true;
       this.log(`翻译 API 请求字段被忽略（messages/stream 固定不可覆盖）: ${m.ignored.join(', ')}`);
     }
-    const prev = this.bestBySeq.get(job.seq);
     if (m.ok && m.text) {
       // 成功一次就把退避复位（用户要求：成功回到 500ms）
       this.translateBackoffMs = 500;
       this.translateNextAttemptAt = 0;
       this.translateFailSinceBySeq.delete(job.seq);   // A7：这句已经有了译文，失败时钟作废
       this.gaveUpTextBySeq.delete(job.seq);           // A12：已经交付，留存的原文也不再需要
-      if (job.kind !== 'stream' || prev == null) this.bestBySeq.set(job.seq, m.text);
       const text = m.text;
       if (job.kind === 'stream') {
         if (job.seq === this.sentenceSeq) this.sink.toDisplay({ type: 'TRANSLATION', text, seq: job.seq });
@@ -791,7 +781,6 @@ export class AsrEngine {
         this.log(`翻译出错（${Math.round((this.translateNextAttemptAt - now) / 100) / 10} 秒后重试）: ` + m.error);
       }
     }
-    this.dropStaleBest();
   }
 
   // —— 队列泵：worker 空闲时按优先级取下一个任务 ——
@@ -840,7 +829,7 @@ export class AsrEngine {
       fromSlot = true;
     }
     // 优先级 3：以往积压补译（当前句无待翻文本时的空档里跑，worker 不空转）。
-    // 坑：同句的 final 可能已交付（bestBySeq 有记录）而 backlog 还排在队列里
+    // 坑：同句的 final 可能已交付（finalDoneBySeq 有记录）而 backlog 还排在队列里
     // （入队时它尚无结果）——不在这里拦截就会二次下发同一句定稿，面板的
     // "末条无译文"兜底会把它挂到更新的句子上（审查发现的实际错挂路径）。
     if (!job) {
@@ -916,7 +905,7 @@ export class AsrEngine {
       // 不会被后续任务误当成自己的结果（盲审 major）。
       this.transGen += 1;
       // 盲审 S2（major）：被放弃的 job 也要**重新入队**，否则该句定稿永远补不回来
-      // （流式半截已进 bestBySeq，会让 backlog 兜底被抑制）。
+      // （只有中间态译文不算交付，backlog 兜底依赖 finalDoneBySeq 判断）。
       const abandoned = this.inFlight;
       this.inFlight = null;
       if (abandoned) this.requeueTranslateJob(abandoned.origin, abandoned.seq, abandoned.text, abandoned.attempts ?? 0);
@@ -966,6 +955,10 @@ export class AsrEngine {
 
   testTranslate(text: string, direction: string): Promise<TranslateTestResult> {
     return new Promise((resolve) => {
+      // P3-7：重入保护 —— 上一次测试还在跑就先结算它（finishTranslateTest 会清掉它的 120s
+      // 定时器与 resolver）。否则第二次测试会覆盖 resolver/timer：第一次的 Promise 永远悬着，
+      // 而它遗留的 120s 定时器到点后会把**第二次**测试提前结算成 timeout。
+      if (this.translateTestResolver) this.finishTranslateTest({ ok: false, error: 'superseded' });
       // 测试不依赖"启用翻译"开关：翻译未启用也创建 worker 实测（模型加载失败会因记忆化只跑一次）
       if (!this.translateWorker) {
         try {
@@ -1223,7 +1216,6 @@ export class AsrEngine {
     this.inFlight = null;
     this.transQueue.length = 0;
     this.streamSlot = null;
-    this.bestBySeq.clear();
     this.finalDoneBySeq.clear();
     this.gaveUpFinalBySeq.clear();
     this.translateFailSinceBySeq.clear();
@@ -1334,13 +1326,17 @@ export class AsrEngine {
   // 定稿：句子结束翻一次并记录。定稿只是"最高优先级入队"：在途的中间态跑完后，
   // worker 下一条立即翻本定稿；同时该句积压的流式任务全部作废。
   private translateFinal(text: string) {
-    if (this.gaveUpFinalBySeq.has(this.sentenceSeq)) return;
     if (!this.translateEnabled || !this.translateWorker || !text) return;
     // A23：缺模型期间不能把整句丢掉（以前这里直接 return，整场都补不回来）——记账等恢复。
+    // P2-1：这段必须排在 `gaveUpFinalBySeq` 早退**之前**。缺模型时，句中先回来的 stream 回包
+    // 已经用**半截文本**给该 seq 记过账（并立起 gaveUp 标记）；若这里先被 gaveUp 早退挡掉，
+    // 全句原文就永远覆盖不了那半截 —— recoverGaveUp 补投的是前缀，还按"定稿"交付。
+    // rememberGaveUpText 是 delete+set，天然覆盖旧文本。
     if (this.translateWarned) {
       this.rememberMissedSentence(this.sentenceSeq, normalizeForTranslate(text));
       return;
     }
+    if (this.gaveUpFinalBySeq.has(this.sentenceSeq)) return;
     const seq = this.sentenceSeq;
     // 坑：不能清 inFlight！worker 里那条 stream 请求还在跑，清了之后泵会把 final
     // 提交上去，stream 回包先到时按 seq 会撞上 final 的在途记账——半截译文被误当
@@ -1363,9 +1359,8 @@ export class AsrEngine {
     }
     if (this.gaveUpFinalBySeq.has(seq)) return;
     // A6：这句的定稿已经交付过、或者已放弃 → 不必再补译。
-    // 以前这里比的是 `bestBySeq.get(seq) === normalizeForTranslate(text)` —— bestBySeq 存的是
-    // **译文**、右边是**规范化后的原文**，除"模型原样回显"外永不相等，守卫恒不成立，
-    // 同一句会反复塞进 backlog。判据改成"定稿是否已经有着落"。
+    // 以前这里比的是"存下来的译文 === 规范化后的原文"—— 译文与原文除"模型原样回显"外永不
+    // 相等，守卫恒不成立，同一句会反复塞进 backlog。判据改成"定稿是否已经有着落"。
     if (this.finalDoneBySeq.has(seq)) return;
     // 队列里已有同 seq 的 final：它一定先跑完并交付定稿，不必再加一条补译
     if (this.transQueue.some(j => j.seq === seq && j.kind === 'final')) return;

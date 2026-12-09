@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 hcz1017
-const SAMPLE_RATE = 16000;
-
-export type AudioDataCallback = (samples: Float32Array) => void;
-
-export interface AudioSource {
-  start(): Promise<void>;
-  stop(): void;
-  setCallback(cb: AudioDataCallback): void;
-  onStopped?: () => void;
-}
+// 音频重采样：把任意采样率的 PCM 降到识别引擎的 16 kHz。
+//
+// 为什么这个文件现在只剩 resample（P3-4）：历史上这里还带 MicrophoneSource /
+// TabCaptureStreamSource / processStream 一整套"直接从 MediaStream 取音"的实现；后来音源
+// 统一收进 asr-engine（AudioWorklet + ScriptProcessor 兜底）与 mic-capture.ts，那些类全仓
+// 零调用方（grep 过 src/ 与 tests/），已删除。本模块现在只做纯 DSP，方便单测。
 
 function designLowpass(cutoff: number, numTaps: number): Float32Array {
   const taps = new Float32Array(numTaps);
@@ -35,7 +31,11 @@ export function resample(src: Float32Array, srcRate: number, dstRate: number): F
   const ratio = srcRate / dstRate;
   const outLen = Math.floor(src.length / ratio);
   const out = new Float32Array(outLen);
-  const cutoff = 0.45 / ratio;
+  // P3-6：截止频率按**源**采样率归一化。升采样（ratio < 1）时 `0.45 / ratio` 会超过 0.5
+  // （= Nyquist）—— 截止点落在 Nyquist 之上，高频反而被**放大**（ratio=0.5 时实测 +3.1dB 峰）。
+  // 夹到 0.5：升采样仍做抗镜像滤波但不越过 Nyquist；降采样（ratio > 1）时 0.45/ratio < 0.5，
+  // 行为与以前完全一致。
+  const cutoff = Math.min(0.5, 0.45 / ratio);
   const numTaps = Math.min(65, Math.max(9, Math.ceil(ratio * 6) | 1));
   const cacheKey = srcRate + '>' + dstRate;
   let filter = lowpassCache.get(cacheKey);
@@ -54,184 +54,4 @@ export function resample(src: Float32Array, srcRate: number, dstRate: number): F
     out[i] = sum;
   }
   return out;
-}
-
-function processStream(
-  stream: MediaStream,
-  callback: AudioDataCallback,
-  onStopped?: () => void
-): { stop: () => void } {
-  const track = stream.getAudioTracks()[0];
-  let stopped = false;
-  let ended = false;
-  let reader: ReadableStreamDefaultReader<any> | null = null;
-
-  function onSourceEnd() {
-    if (ended) return;
-    ended = true;
-    onStopped?.();
-  }
-
-  let log = (...args: any[]) => console.log('[TM Audio]', ...args);
-
-  track.onended = () => { log('track.onended 触发'); stopped = true; onSourceEnd(); };
-
-  let stop = () => {
-    if (ended) return;
-    stopped = true;
-    reader?.cancel();
-    track.stop();
-    ended = true;
-  };
-
-  log('processStream start, hasMSTP=', 'MediaStreamTrackProcessor' in window, 'track.readyState=', track.readyState, 'track.id=', track.id);
-
-  let retryCount = 0;
-
-  if ('MediaStreamTrackProcessor' in window) {
-    startReader();
-  } else {
-    log('MSTP 不支持，降级到 AudioContext');
-    audioContextFallback();
-  }
-
-  async function startReader() {
-    log('startReader 启动');
-    while (!stopped) {
-      try {
-        retryCount++;
-        log('创建 MSTProcessor #', retryCount);
-        const processor = new (window as any).MediaStreamTrackProcessor({ track });
-        const r = processor.readable.getReader();
-        reader = r;
-        retryCount = 0;
-        await pump(r);
-        reader = null;
-        if (!stopped) { log('pump 结束(done), 准备重新连接'); await new Promise(r => setTimeout(r, 50)); }
-      } catch (e) {
-        log('startReader 创建失败:', e);
-        if (stopped) { log('startReader: 已停止, 退出'); return; }
-        log('500ms 后重试...');
-        await new Promise(r => setTimeout(r, 500));
-      }
-    }
-    log('startReader 退出');
-  }
-
-  async function pump(r: ReadableStreamDefaultReader<any>) {
-    log('pump 开始读取');
-    while (!stopped) {
-      try {
-        const { value, done } = await r.read();
-        if (done) { log('pump: 可读流返回 done'); return; }
-        const data = value as AudioData;
-        const srcRate = data.sampleRate;
-        const srcBuf = new Float32Array(data.numberOfFrames);
-        data.copyTo(srcBuf, { planeIndex: 0, format: 'f32-planar' });
-        data.close();
-        const resampled = srcRate === SAMPLE_RATE ? srcBuf : resample(srcBuf, srcRate, SAMPLE_RATE);
-        callback(resampled);
-      } catch (e) {
-        log('pump 错误:', e);
-        return;
-      }
-    }
-    log('pump 退出');
-  }
-
-  function audioContextFallback() {
-    let ctx: AudioContext;
-    try {
-      ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
-    } catch {
-      ctx = new AudioContext();
-    }
-    const source = ctx.createMediaStreamSource(stream);
-    // ponytail: ScriptProcessorNode 已废弃，主线程阻塞时会丢帧
-    // 仅在 AudioWorklet 不可用时作为降级（最终会被 Chrome 移除）
-    const node = ctx.createScriptProcessor(4096, 1, 1);
-    node.onaudioprocess = (e) => {
-      if (!stopped) callback(new Float32Array(e.inputBuffer.getChannelData(0)));
-    };
-    source.connect(node);
-    // offscreen 文档可能无法自动 resume，用 message 驱动
-    const tryResume = () => ctx.resume().catch(() => {});
-    tryResume();
-
-    const stopFallback = () => {
-      if (ended) return;
-      stopped = true;
-      node.disconnect();
-      source.disconnect();
-      ctx.close().catch(() => {});
-      ended = true;
-      track.stop();
-    };
-
-    stop = stopFallback;
-  }
-
-  return { stop: () => stop() };
-}
-
-export class MicrophoneSource implements AudioSource {
-  private stream: MediaStream | null = null;
-  private cleanup: (() => void) | null = null;
-  private callback: AudioDataCallback = () => {};
-  onStopped?: () => void;
-
-  setCallback(cb: AudioDataCallback) { this.callback = cb; }
-
-  async start(): Promise<void> {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { sampleRate: { ideal: SAMPLE_RATE }, channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-    this.stream = stream;
-    const p = processStream(stream, this.callback, this.onStopped);
-    this.cleanup = p.stop;
-  }
-
-  stop() {
-    this.cleanup?.();
-    this.cleanup = null;
-    this.stream = null;
-  }
-}
-
-export class TabCaptureStreamSource implements AudioSource {
-  private stream: MediaStream | null = null;
-  private cleanup: (() => void) | null = null;
-  private callback: AudioDataCallback = () => {};
-  private streamId: string;
-  onStopped?: () => void;
-
-  constructor(streamId: string) { this.streamId = streamId; }
-
-  setCallback(cb: AudioDataCallback) { this.callback = cb; }
-
-  async start(): Promise<void> {
-    const stream: MediaStream = await (navigator.mediaDevices.getUserMedia as any)({
-      audio: {
-        mandatory: {
-          chromeMediaSource: 'tab',
-          chromeMediaSourceId: this.streamId,
-        },
-      },
-    });
-    this.stream = stream;
-
-    // Chrome capture tab 时会静音原标签页，需要 playback 恢复听觉
-    const el = document.createElement('audio');
-    el.srcObject = stream;
-    el.play().catch(() => {});
-
-    const p = processStream(stream, this.callback, this.onStopped);
-    this.cleanup = () => { el.pause(); el.srcObject = null; p.stop(); };
-  }
-
-  stop() {
-    this.cleanup?.();
-    this.cleanup = null;
-    this.stream = null;
-  }
 }
