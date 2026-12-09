@@ -69,11 +69,30 @@ test('PC7 源码守卫：onHostMessage 只注册到 hostListeners，不再有扩
   assert.match(body, /hostListeners\.push\(handler\);/);
 });
 
-test('扩展分支：sendToHost 的应答原样透传（sendMessage 返回 undefined 不抛）', async () => {
+test('扩展分支：sendToHost 的应答原样透传（哨兵值必须一模一样）', async () => {
   // 注意：这条**不是** Web 分支（IS_EXTENSION=true，走的是 chrome.runtime.sendMessage）。
-  // 以前它的用例名写着"Web 分支"，实际测的是扩展分支 —— 假测试，故改名。
-  const got = await platform.sendToHost({ type: 'NOBODY_LISTENS' });
-  assert.equal(got, undefined, '扩展分支下 sendMessage 返回 undefined 也不该抛');
+  // 旧断言是 assert.equal(got, undefined) —— 而 undefined 恰好也是"异常被 catch 吞掉"的结果，
+  // 所以它区分不了透传与吞错。这里让 stub 返回哨兵值，只有真透传才能拿到它。
+  const SENTINEL = { __ok: 1 };
+  const realSend = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = async () => SENTINEL;
+  try {
+    assert.equal(await platform.sendToHost({ type: 'NOBODY_LISTENS' }), SENTINEL,
+      '扩展分支必须把 sendMessage 的应答原样返回，而不是吞掉');
+  } finally {
+    globalThis.chrome.runtime.sendMessage = realSend;
+  }
+});
+
+test('扩展分支：sendMessage 抛异常 → sendToHost 返回 undefined 且不抛', async () => {
+  const realSend = globalThis.chrome.runtime.sendMessage;
+  globalThis.chrome.runtime.sendMessage = () => { throw new Error('broken host'); };
+  try {
+    // platform.ts 把同步抛包在 try/catch 里，契约是退化成 undefined（调用方 await 得到 undefined）
+    assert.equal(await platform.sendToHost({ type: 'NOBODY_LISTENS' }), undefined);
+  } finally {
+    globalThis.chrome.runtime.sendMessage = realSend;
+  }
 });
 
 test('Web 分支（独立模块实例）：sendToHost → onHostMessage、emitToPanel → 面板侧，两边互不串', async (t) => {

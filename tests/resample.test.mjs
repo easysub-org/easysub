@@ -90,14 +90,33 @@ test('滤波器系数按采样率缓存：重复调用结果完全一致', () =>
   assert.deepEqual(Array.from(a), Array.from(b));
 });
 
-test('不同源采样率不会串用彼此的滤波器（缓存键必须区分）', () => {
-  // 48k 与 44.1k 各自长 60ms，同一段 1kHz 正弦，输出不该完全相同
-  const s48 = resample(sine(2880, 1000, HZ48), HZ48, HZ16);
-  const s441 = resample(sine(2646, 1000, HZ441), HZ441, HZ16);
-  assert.equal(s48.length, 960);
-  assert.equal(s441.length, 960);
-  assert.ok(rms(s48) > 0.3 && rms(s441) > 0.3, '两者都该保留 1 kHz');
-  assert.notDeepEqual(Array.from(s48).slice(0, 100), Array.from(s441).slice(0, 100));
+test('不同源采样率不会串用彼此的滤波器（缓存键必须区分）', async () => {
+  // 旧写法是假绿：48k/44.1k 两段输入本就不同（长度、采样率都不一样），比较它们必然不等 ——
+  // 把 cacheKey 改成常量 'fixed' 也全绿。真正要证明的是"48k 的结果不受先前 44.1k 调用的影响"。
+  const src48 = sine(2880, 1000, HZ48);
+  // 干净顺序：先算 48k（此时缓存里还没有它的键）
+  const clean48 = resample(src48, HZ48, HZ16);
+  // 污染顺序：先跑 44.1k 把缓存塞热，再算同一段 48k
+  resample(sine(2646, 1000, HZ441), HZ441, HZ16);
+  const after441 = resample(src48, HZ48, HZ16);
+  assert.equal(after441.length, clean48.length);
+  // 键若串用，44.1k 的滤波器会被套到 48k 上：最坏直接 NaN，较轻时波形被改变。
+  assert.ok(Array.from(after441).every(Number.isFinite), '48k 输出不能因为复用 44.1k 的滤波器变成 NaN');
+  for (let i = 0; i < clean48.length; i++) {
+    assert.ok(Math.abs(after441[i] - clean48[i]) <= 1e-6,
+      `第 ${i} 个样本不同：${after441[i]} vs ${clean48[i]}（缓存键没有区分源采样率）`);
+  }
+  // 另外用一份独立模块实例复核"44.1k 的结果也不受 48k 先行调用影响"（双向）。
+  const fresh = await import('../src/audio-processor.ts?fresh-cache');
+  const src441 = sine(2646, 1000, HZ441);
+  const clean441 = resample(src441, HZ441, HZ16);
+  resample(src48, HZ48, HZ16);
+  const after48 = resample(src441, HZ441, HZ16);
+  const fresh441 = fresh.resample(src441, HZ441, HZ16);
+  for (let i = 0; i < clean441.length; i++) {
+    assert.ok(Math.abs(after48[i] - clean441[i]) <= 1e-6 && Math.abs(fresh441[i] - clean441[i]) <= 1e-6,
+      `44.1k 第 ${i} 个样本受 48k 调用影响（缓存键没有区分源采样率）`);
+  }
 });
 
 test('空输入不炸', () => {

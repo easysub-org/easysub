@@ -72,6 +72,14 @@ test('S5 置顶：有重入闸，且失败要可见（不再只有 console）', 
 test('S6 失联提示可撤销：通道有"恢复"回调，浮窗注册它清提示', () => {
   assert.match(channelSrc, /export function setPeerBackHandler/, '通道需要"失联后恢复"回调');
   assert.match(channelSrc, /if \(wasLost\) \{/, 'dispatch 必须识别"从失联中恢复"');
+  // 只匹配 `if (wasLost) {` 是假绿：把 wasLost 的取值来源改成 false，分支永远不进，正则照样命中。
+  // 必须同时钉住它的来源（= 上一刻的 lostNotified），否则"恢复回调"形同虚设。
+  assert.match(channelSrc, /const wasLost = lostNotified;/, 'wasLost 必须取自"上一刻是否已判失联"');
+  // W4：浮窗侧判失联必须比面板侧更宽松（面板加载模型时主线程会阻塞十几秒）——
+  // 两处取值和常量本身都要钉住，否则把 lostMs 统一回 8 秒测试仍全绿。
+  assert.match(channelSrc, /const SUBTITLE_PEER_LOST_MS = 20000;/, '浮窗侧失联阈值必须是 20s（W4）');
+  assert.match(channelSrc, /const lostMs = r === 'subtitle' \? SUBTITLE_PEER_LOST_MS : PEER_LOST_MS;/,
+    '失联阈值必须按角色分流：浮窗 20s / 面板 8s');
   assert.match(rectSrc, /setPeerBackHandler\(\(\) => \{ shell\.handle\(\{ type: 'NOTICE', level: 'info', message: '' \}\)/, '恢复时要清掉提示');
 });
 

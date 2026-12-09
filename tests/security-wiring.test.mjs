@@ -43,7 +43,9 @@ test('S2 API Key 走平台层单点读写（不再散落各处）', () => {
 
 test('S3 「打开授权页」入口与 micGranted 标记成对存在', () => {
   // ① 入口：panel.ts 必须能打开 permission.html（否则页面又是死代码）
-  assert.match(panel, /permission\.html/, '麦克风错误模态必须给出 permission.html 的入口');
+  // 必须匹配**真实调用**而不是注释（panel.ts 的注释里也提到 permission.html，
+  // 旧正则命中的正是它：删掉调用测试仍全绿）。
+  assert.match(panel, /chrome\.runtime\.getURL\('permission\.html'\)/, '麦克风错误模态必须真的打开 permission.html');
   // ② 写入方：permission.ts 必须用共享常量写标记（不能是裸字符串，否则两边会漂移）
   assert.match(permission, /MIC_GRANTED_KEY/, 'permission.ts 必须写共享的 micGranted 常量');
   assert.doesNotMatch(permission, /\{\s*micGranted:\s*true\s*\}/, '不要用裸字符串写 micGranted');
