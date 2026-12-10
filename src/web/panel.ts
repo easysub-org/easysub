@@ -262,6 +262,9 @@ function restorePanelWindow() {
 
 // 字幕浮窗的开关状态：由 host 的生命周期钩子与面板的勾选框共同驱动
 let subtitleWantOpen = true;
+// 台账 B-1：本次启动是否**为此新开/重建**了字幕浮窗。启动夭折时只回收"本次开的"，
+// 用户自己早开的窗口、或上一场错误提示留下的窗口与本次启动无关，不能一起关掉。
+let openedByStart = false;
 
 // 关掉字幕浮窗（宿主侧主动关窗的统一入口）。除关窗外还清掉通道的"对端在线"标记：
 // 窗口都没了，hasPeer() 不该再返回 true——否则 waitForPeer 会立刻通过、把让位请求
@@ -414,6 +417,10 @@ const hooks: PanelHostHooks = {
   // 所以这两件事都必须在点击任务的最前面做掉。
   async prepareStart(source) {
     syncSubtitleOpenFlag();
+    // 台账 B-1：先记下"这次启动之前是否已经有窗口"。只有本次新开/重建的窗口才允许在
+    // 启动夭折时被回收。每轮 prepareStart 都重置标记，避免上一轮的成功残留影响本轮。
+    const hadWindow = onSubtitleWindowRef() != null;
+    openedByStart = false;
     // 环境门卫必须排在**取音频之前**：sherpa 的 wasm 需要 SharedArrayBuffer（只在
     // crossOriginIsolated 下可用）。面板里的那道检查在 prepareStart 之后才跑，若这里
     // 先弹屏幕选择器，用户共享完屏幕才被告知"环境不合格"，白共享一次（共享指示灯闪一下）。
@@ -421,7 +428,11 @@ const hooks: PanelHostHooks = {
     // 坑：Web 版的唯一显示端就是字幕浮窗。浮窗被弹窗拦截时（window.open 返回 null），
     // 会话起来也只会是"识别中却什么都看不到"——这里如实拦下，让面板走早退路径
     // （释放已预取的流、不开无声会话），而不是让用户对着面板猜。
-    if (subtitleWantOpen && !openSubtitleWindow()) return { displayUnavailable: true };
+    if (subtitleWantOpen) {
+      const w = openSubtitleWindow();
+      openedByStart = !!w && !hadWindow;
+      if (!w) return { displayUnavailable: true };
+    }
     void primeSubtitlePrefs();
     // 坑：模型没装时**绝不能先弹屏幕选择器**。首次安装模型要下载 412MB（分钟级），
     // 等它下完用户激活早已过期，preStream 只能被丢弃——屏幕上却留下过一次"已共享"
@@ -430,7 +441,10 @@ const hooks: PanelHostHooks = {
     // 同时把刚开的浮窗收掉：这次会话起不来，留一个空浮窗只会让人以为已经开始了。
     // （用户点「开始识别」时会重新开，那一次是新窗口 + 新鲜手势。）
     if (!(await isAsrModelReady())) {
-      closeSubtitleWindowNow();
+      // 台账 B-1：只收掉本次启动开的窗口。用户自己早开的/错误提示留下的窗口不是本次
+      // 创建的，关掉后引导如果被取消（用户不装模型）就再也回不来；保留它，下一轮
+      // 真正开始时会直接复用（openSubtitleWindow 对已有窗口是 focus）。
+      if (openedByStart) { closeSubtitleWindowNow(); openedByStart = false; }
       return { modelPending: true };
     }
     const stream = await preAcquireAudio(source);
@@ -441,7 +455,11 @@ const hooks: PanelHostHooks = {
   // prepareStart 已经预开了字幕浮窗，这里必须把它收回去——否则屏幕上留着一个空浮窗，
   // 用户以为已经开始识别了，其实什么都没跑。
   startAborted() {
-    closeSubtitleWindowNow();
+    // 台账 B-1：只回收"本次启动预开/重建的"窗口。以前无条件关窗，用户先自己开着浮窗
+    // （或上一场错误提示留下的窗）再点开始、随后在屏幕选择器里取消时，那个与本次启动
+    // 无关的窗口会被误关。
+    if (openedByStart) closeSubtitleWindowNow();
+    openedByStart = false;
   },
 
   // 音源下拉：Web 版没有"当前标签页"，摘掉该项

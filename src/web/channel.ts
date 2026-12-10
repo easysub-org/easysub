@@ -65,6 +65,9 @@ let readySent = false;
 // 引用（setFallbackPeerWindow 登记）。两个方向都不依赖广播，点对点送达。
 // 台账 C6：以前 targetOrigin 用 '*'，任意源的窗口都能收到这些消息（含字幕文本）；
 // 现在先校验目标窗口同源，再用 location.origin 作为 targetOrigin。
+// 台账 B-2：file:// 下 origin 序列化是字符串 "null"，它**不是**合法 targetOrigin
+// （postMessage 只接受 "*"、"/" 或合法 origin，传 "null" 会抛 SyntaxError → 消息静默丢失）。
+// 这种极窄组合下回退 "*"，安全性由前面的同源校验保证。
 let fallbackTarget: Window | null = null;
 export function setFallbackPeerWindow(w: Window | null) {
   fallbackTarget = w && !w.closed ? w : null;
@@ -77,7 +80,9 @@ function postViaOpener(msg: any) {
   try {
     if (w.location.origin !== location.origin) return;
   } catch { return; }
-  try { w.postMessage({ from: role, pair: pairId, msg }, location.origin); } catch { /* 已关闭 */ }
+  // 台账 B-2：file:// 的 "null" 不能直接当 targetOrigin；回退 "*" 时目标已经过同源校验。
+  const targetOrigin = location.origin === 'null' ? '*' : location.origin;
+  try { w.postMessage({ from: role, pair: pairId, msg }, targetOrigin); } catch { /* 已关闭 */ }
 }
 
 /**
