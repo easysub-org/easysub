@@ -586,6 +586,10 @@ let transcriptLoadGen = 0;
 // 本 popup 生命周期内见过的最大句序号：SENTENCE_DONE 的 seq 回绕（小于等于它）
 // 即"用户重启了会话"，旧条目的 seq 全部作废（见 SENTENCE_DONE 分支注释）
 let maxSeqSeen = 0;
+// 本次识别会话的起点（bg 下发的 startedAt，毫秒）。时间戳显示与 SRT/TXT 导出的零点
+// 必须用它，而不是"跨会话全量历史里最早一句"（台账：旧实现重启会话后会出现 [980:12]
+// 这种巨大偏移）。0 = 尚未收到有效 startedAt，回退旧逻辑（兼容旧会话/无戳场景）。
+let sessionTsOrigin = 0;
 // 引导卡停在"需要刷新页面"的就绪态（刚导入的识别模型本页换不掉）
 let asrReloadPending = false;
 const PREFS_KEY = 'tmspeech_prefs';
@@ -1353,7 +1357,8 @@ function buildExport(): { name: string; content: string; mime: string } {
   // 坑：译文是否导出跟随"历史字幕显示翻译"开关——用户没勾就只导出原文
   const withTr = chkTranscriptTr.checked;
   const entries = transcriptEntries.filter(e => e && e.text);
-  const baseTs = entries.find(e => e.ts > 0)?.ts || 0;
+  // 台账：零点优先用本会话 startedAt；没有时回退"历史里首条有效 ts"（兼容旧会话/无戳）。
+  const baseTs = sessionTsOrigin > 0 ? sessionTsOrigin : (entries.find(e => e.ts > 0)?.ts || 0);
   const stamp = () => {
     const d = new Date();
     return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
@@ -1369,15 +1374,22 @@ function buildExport(): { name: string; content: string; mime: string } {
     // 时标按首条有效 ts 为原点偏移；legacy ts=0 条目无真实时刻，顺延上一条结束 +0.5s
     // 台账 P4：结束时刻**不能恒为 +2s** —— 识别句间隔经常小于 2 秒，写死就会出现
     // cue 重叠（播放器里两条字幕互相顶掉）。分两遍：先算每条起点，再按"下一条起点"截断。
+    // 台账：会话零点生效时，SRT 只导出本会话的条目 —— 旧会话条目没有相对本会话的合法位置，
+    // 塞进同一条时间轴只会得到负时间/互相重叠；原文仍完整保留在 TXT/JSON 里。
+    const srtEntries = baseTs && sessionTsOrigin > 0
+      ? entries.filter(e => e.ts >= sessionTsOrigin)
+      : entries;
     const starts: number[] = [];
     let prevEnd = 0;
-    for (const e of entries) {
-      const start = e.ts && baseTs ? (e.ts - baseTs) / 1000 : prevEnd + (prevEnd ? 0.5 : 0);
+    for (const e of srtEntries) {
+      // 台账：会话零点之前的条目（旧会话/legacy ts=0）没有本会话时标，顺延上一条起点，
+      // 避免 SRT 出现负时间；本会话条目才按真实偏移。
+      const start = baseTs && e.ts >= baseTs ? (e.ts - baseTs) / 1000 : prevEnd + (prevEnd ? 0.5 : 0);
       starts.push(start);
       prevEnd = start + 2;
     }
     const blocks: string[] = [];
-    entries.forEach((e, i) => {
+    srtEntries.forEach((e, i) => {
       const start = starts[i];
       const next = starts[i + 1];
       // 台账 P3-5a：同一起点（next === start）也要用 next 收尾 —— 旧判据 `next > start`
@@ -1392,7 +1404,8 @@ function buildExport(): { name: string; content: string; mime: string } {
   }
   // txt
   const lines = entries.map(e => {
-    const t = e.ts && baseTs ? `[${fmtClock(e.ts - baseTs)}] ` : '';
+    // 台账：与列表显示口径一致 —— 会话零点之前的条目不给时标
+    const t = baseTs && e.ts >= baseTs ? `[${fmtClock(e.ts - baseTs)}] ` : '';
     return t + e.text + (withTr && e.tr ? '\n' + e.tr : '');
   });
   return { name: `easysub-${stamp()}.txt`, mime: 'text/plain', content: lines.join('\n\n') };
@@ -1465,6 +1478,9 @@ function setStatus(status: string, startedAt?: number) {
   hero.classList.toggle('Running', status === 'Running');
   if (status === 'Running') {
     hasStarted = true;
+    // 台账：会话零点只认 bg 下发的 startedAt。注意 doStart 里的乐观 setStatus('Running')
+    // 不带戳，不能拿"现在"冒充（否则零点会漂移）；没有有效戳时保留旧值/0，走回退逻辑。
+    if (typeof startedAt === 'number' && startedAt > 0) sessionTsOrigin = startedAt;
     statusWordEl.textContent = tSync(currentLang, 'stateRunning');
     // 坑：必须把 bg 下发的 startedAt 传给计时器——写死 startTimer() 会以"收到这条
     // 消息的时刻"为基线，重开面板计时归零、跨面板不连续
@@ -1503,6 +1519,9 @@ let panelLogs: PanelLog[] = [];
 let logsOpen = false;
 //: "清空"的序号：作废在途的 GET_LOGS 响应（否则清空后老日志会被它的回调合并回来）。
 let logsClearedAt = 0;
+//: 日志保留上限：内存数组、计数与 DOM 节点共用同一个值（台账：DOM 曾用 520、内存 500，
+//: 两条路径行数/计数不一致）。renderLogs 按 visibleLogs() 全量重建，天然 ≤ 此值。
+const LOG_KEEP = 500;
 
 /** 面板本地记录（**始终**记，与日志窗是否打开无关）。 */
 function pushLocalLog(level: string, source: string, message: string,
@@ -1521,7 +1540,7 @@ function pushLocalLog(level: string, source: string, message: string,
   const isNew = seen < 0;
   if (isNew) panelLogs.push(entry);
   else panelLogs[seen] = entry;
-  if (panelLogs.length > 500) panelLogs = panelLogs.slice(-500);
+  if (panelLogs.length > LOG_KEEP) panelLogs = panelLogs.slice(-LOG_KEEP);
   // 打开时**增量追加**，但**只在真的是新条目时**：命中已存在的 id（我们自己记过、宿主又回播）
   // 时数组去重了、DOM 却会多出一行 —— 盲审 P1-1：计数 N 条、屏幕 2N 行，直接打脸这个 feature。
   if (logsOpen && isNew) queueLogAppend(entry);
@@ -1565,7 +1584,7 @@ function appendLogRows(entries: PanelLog[]): void {
     list.appendChild(line);
   }
   // DOM 也要有上限：内存留 500 条，但屏幕上的节点同样不能无限长
-  while (list.childElementCount > 520) list.removeChild(list.firstElementChild!);
+  while (list.childElementCount > LOG_KEEP) list.removeChild(list.firstElementChild!);
   if (atBottom) list.scrollTop = list.scrollHeight;
   const count = $opt('logCount');
   if (count) count.textContent = tSync(currentLang, 'logsCount').replace('{n}', String(visibleLogs().length));
@@ -2620,12 +2639,15 @@ function renderTranscript() {
 
 // 单条渲染：时间戳（相对本会话第一条带时标条目的 [mm:ss] 偏移）+ 正文 +（开关开启时的）译文
 function renderEntryHtml(entry: TranscriptEntry, q?: string): string {
-  // 坑：origin 曾取 transcriptEntries[0].ts——升级用户的存储里首条往往是 legacy(ts=0)，
-  // 会把整个列表的时间戳全部误伤抑制。改为取首条 ts>0 的条目做会话零点；
-  // 自身 ts=0（legacy/转发缺戳兜底）的条目仍单独不显示时标
-  const origin = transcriptEntries.find(t => t.ts > 0)?.ts || 0;
+  // 台账：零点优先用本会话 startedAt（旧实现取"跨会话全量历史最早 ts"，重启会话后
+  // 新句子会出现 [980:12] 这类巨大偏移）。没有 startedAt 时回退旧逻辑。
+  // 选择方案 a：会话零点生效时，零点之前的旧会话条目**不显示时标**（视觉更干净，
+  // 也不会出现负偏移）——文案已同步更新。
+  const origin = sessionTsOrigin > 0
+    ? sessionTsOrigin
+    : (transcriptEntries.find(t => t.ts > 0)?.ts || 0);
   let html = '';
-  if (chkShowTs.checked && entry.ts > 0 && origin > 0) {
+  if (chkShowTs.checked && entry.ts > 0 && origin > 0 && entry.ts >= origin) {
     const sec = Math.max(0, Math.round((entry.ts - origin) / 1000));
     const mm = String(Math.floor(sec / 60)).padStart(2, '0');
     const ss = String(sec % 60).padStart(2, '0');
@@ -2695,6 +2717,8 @@ btnClear.onclick = () => {
   transcriptLoaded = true;
   pendingTranscript.length = 0;
   transcriptEntries = [];
+  // 台账：清空历史 = 没有任何时间轴，零点一并归零（下次会话 / 新的历史首条重新建立）
+  sessionTsOrigin = 0;
   // 走 transcript-store 的串行队列：直接 storage.remove 会与 bg/宿主正在排队的
   // appendTranscript（get→push→set）交错——remove 落在读之后写之前，那一句就被写回来了，
   // 表现为"清空后凭空冒出一句"。入队消除这个竞态。
@@ -3255,7 +3279,11 @@ onMessageFromHost((msg) => {
           : undefined;
         if (!target) {
           const last = transcriptEntries[transcriptEntries.length - 1];
-          if (last && !last.tr) target = last;
+          // 台账：与 transcript-store.ts 口径对齐（那里是 arr.find(e => e.seq === undefined
+          // && !e.tr)）：seq>0 精确匹配失败时，只有末条是**无 seq 的 legacy 条目**且无译文
+          // 才回退；末条若是 seq 更大的新句，宁可放弃也不能把旧译文错挂到它身上。
+          const isLegacy = !!last && (last.seq === undefined || last.seq === 0);
+          if (isLegacy && !last!.tr) target = last;
         }
         if (target) {
           target.tr = String(msg.text);

@@ -102,7 +102,7 @@ const strings: Record<string, Record<string, string>> = {
     // —— 时间戳开关 + 主题/三模式帮助（用户要求每个新增设置项都有 ? 气泡）——
     showTimestamps: '显示时间戳',
     showTrInHistory: '历史字幕显示翻译',
-    helpTimestamps: '在每句前显示 [分:秒] 时标，表示相对本次会话第一句的偏移；旧版本记录的句子没有时标信息，只显示纯文本。',
+    helpTimestamps: '在每句前显示 [分:秒] 时标，表示相对本次会话第一句的偏移；开始本次识别之前的旧记录、以及旧版本记录的无时标句子只显示纯文本。',
     helpAppearance: '更换面板强调色：影响开关选中态、滑杆填充、主按钮与命中高亮等控件配色，选择自动保存。',
     helpOverlayBg: '字幕叠层的背景样式：毛玻璃=半透明模糊底；纯色=不透明深色底；描边=无底色、仅文字描边。切换即时生效。',
     // —— t28 背景风格四选一 + 动效开关 ——
@@ -466,7 +466,7 @@ const strings: Record<string, Record<string, string>> = {
     errorPrefix: 'Error: {m}',
     showTimestamps: 'Show Timestamps',
     showTrInHistory: 'Show translation in history',
-    helpTimestamps: 'Shows an [mm:ss] offset before each line, relative to the first sentence of this session. Sentences recorded by older versions carry no timestamp and appear as plain text.',
+    helpTimestamps: 'Shows an [mm:ss] offset before each line, relative to the first sentence of this session. Sentences recorded before the current session (and sentences from older versions without a timestamp) appear as plain text.',
     helpAppearance: 'Changes the panel accent color used by toggles, slider fills, the primary button and highlights. Your choice is saved automatically.',
     helpOverlayBg: 'Background style of the subtitle overlay: Glass = translucent blurred backdrop; Solid = opaque dark plate; Outline = no plate, outlined text only. Changes apply instantly.',
     bgSchemeLabel: 'Background',
