@@ -60,6 +60,12 @@ function handlePortMessage(msg: any) {
   reconnectAttempt = 0;
   if (msg?.type === 'MIC_CAPTURE_START') { void micHost.start(); return; }
   if (msg?.type === 'MIC_CAPTURE_STOP') { micHost.stop(); return; }
+  // P2-B2：终态也要兜底停采集。bg 的停止令是 `sendToFloating`（端口不在就直接丢弃），
+  // 而"SW 被回收 + 本窗口重连退避"的窗口里正好没有端口 —— 那条 MIC_CAPTURE_STOP 就丢了，
+  // 麦克风会一直热着（指示灯常亮、MIC_CHUNK 被 bg 丢弃）。bg 在每次 onConnect 必发一条
+  // STATUS_CHANGED，这里据此自行收尾；micHost.stop() 幂等（没在采就是空操作）。
+  // 放在 shell.handle 之前：先停采集再刷 UI，两者互不依赖。
+  if (msg?.type === 'STATUS_CHANGED' && msg.status !== 'Running') micHost.stop();
   shell.handle(msg);
 }
 

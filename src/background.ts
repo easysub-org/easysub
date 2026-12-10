@@ -505,7 +505,19 @@ chrome.runtime.onConnect.addListener((port) => {
           if (s?.status === 'Running') { src = s.source || src; status = s.status; }
         } catch { /* 读不到快照就按内存态 */ }
       }
-      if (status === 'Running' && src === 'mic') sendToFloating({ type: 'MIC_CAPTURE_START' });
+      // P2-B2：对账要按**最终** status 分流。以前只补 START —— 而"停止令"在浮窗端口缺失的
+      // 窗口里会被 sendToFloating 静默丢弃（没端口就直接 return），于是 SW 回收/浮窗重连
+      // 退避期间停止会话后，麦克风一直热着（指示灯常亮、MIC_CHUNK 被丢弃），下一场会话
+      // 复用同一窗口时麦克风还是热的。
+      if (src === 'mic') {
+        sendToFloating({ type: status === 'Running' ? 'MIC_CAPTURE_START' : 'MIC_CAPTURE_STOP' });
+      }
+      // P3-B3：上面那条 STATUS_CHANGED 发的是**内存态**（冷启动时是初值 'Stopped'）。
+      // 回源快照后若结论不同（尤其 Running），必须补发一条纠正 —— 否则冷启动的 mic 会话里
+      // 浮窗一直显示"已停止"、停止按钮置灰，用户没法停，也没有任何后续消息会纠正它。
+      if (status !== pipelineStatus) {
+        sendToFloating({ type: 'STATUS_CHANGED', status, startedAt: sessionStartedAt });
+      }
     })();
     return;
   }
@@ -672,6 +684,10 @@ chrome.runtime.onConnect.addListener((port) => {
               } catch { /* 读不到就维持 null：closeFloating 自己也会回源 storage */ }
             }
             sendToPopup({ type: 'STATUS_CHANGED', status: 'Running', startedAt: sessionStartedAt });
+            // P3-B3：自愈后显示端也要纠正 —— 冷启动时浮窗收到的可能是初值 'Stopped'
+            // （见 onConnect 的第一条 STATUS_CHANGED），不补这一条，system/mic 的浮窗会
+            // 停在"已停止"外观（停止按钮置灰），而会话其实在跑。
+            sendToFloating({ type: 'STATUS_CHANGED', status: 'Running', startedAt: sessionStartedAt });
             persistSession();
           });
         } else if (msg.payload.tabId && msg.payload.status === 'Running') {
@@ -723,6 +739,8 @@ chrome.runtime.onConnect.addListener((port) => {
             // 坑：startedAt 必须带上（可能为 0）——popup 据此校准计时基准；
             // 且这行要放在回填之后，否则转发的还是 0
             sendToPopup({ type: 'STATUS_CHANGED', status: 'Running', startedAt: sessionStartedAt });
+            // P3-B3：同 non-tab 分支 —— 显示端（浮窗）也要收到 Running 纠正。
+            sendToFloating({ type: 'STATUS_CHANGED', status: 'Running', startedAt: sessionStartedAt });
             persistSession();
           }).catch(() => {
             // B6：已过期的上报不能拆掉当前会话（用户可能刚停止又开了新的）
@@ -996,8 +1014,19 @@ function cleanupAll() {
   // B13：撤定时器前必须先替**欠着收尾的那一页**收掉叠层 —— 场景是「tab A 出错留下冻结
   // 字幕框（定时器欠着 A）→ 用户在 tab B 起新会话又出错」：直接清空 noticeHideTabId 会让
   // A 那块叠层既没有定时器也没人再管，只能刷新页面才消失。与 START 里的 staleTab 收尾同构。
-  if (noticeHideTimer) { clearTimeout(noticeHideTimer); noticeHideTimer = null; }
-  if (noticeHideTabId != null) {
+  //
+  // P2-B1：**本次收敛要保留提示时，欠账收尾必须整个让路**（连定时器都不许撤）。
+  // 时序（nomodel 包/模型缺失时必现）：asr-engine.init 先 toPanel(ERROR)、再 requestStop()
+  // → ERROR 分支置 keepFloatingForNotice=true 并跑第一次 cleanupAll（tabId=本页，末尾武装
+  // 12s 兜底、随后 captureTabId=null）→ FW_STOP 触发第二次 cleanupAll，此时
+  // noticeHideTabId(=本页) !== captureTabId(=null) 恒成立 —— 旧代码会在这里把**刚保留的
+  // 提示层立刻藏掉**，而末尾因 tabId=null 又不再重新武装，于是提示"一闪即灭"。
+  // 用 keepFloatingForNotice 而不是 `noticeHideTabId === captureTabId` 判断：第二次收敛时
+  // captureTabId 已是 null，按页比较根本认不出"这是同一页"。欠账页与保留页不同时也不收 ——
+  // 它自己的 12s 兜底（定时器保留）仍会在到点时按 sameTabSession 判据把那一页收掉。
+  const keepNoticeDebt = keepFloatingForNotice;
+  if (noticeHideTimer && !keepNoticeDebt) { clearTimeout(noticeHideTimer); noticeHideTimer = null; }
+  if (noticeHideTabId != null && !keepNoticeDebt) {
     if (noticeHideTabId !== captureTabId) hideOverlay(noticeHideTabId);
     noticeHideTabId = null;
   }
