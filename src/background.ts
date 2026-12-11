@@ -497,6 +497,11 @@ chrome.runtime.onConnect.addListener((port) => {
     // mic 会话的采集端就在这个窗口里：端口一连上（含冷 SW 复活/窗口重载）就下采集令。
     // 内存态不可信时回源会话快照——SW 被回收再唤醒后 sessionSource 归零是常态。
     (async () => {
+      // C-1：本段跨 await（storage.session.get），而冷启动窗口内用户完全可能已经停止
+      // （cleanupAll 会把 pipelineStatus 置 Stopped 并自增 sessionEpoch）。入口记代次、
+      // await 之后复检 —— 过期快照若照旧发 Running/MIC_CAPTURE_START，浮窗会显示"运行中"、
+      // 麦克风灯亮，直到下一个状态事件才纠正（与 B6 的 RECONNECT 守卫同口径）。
+      const epochAtEntry = sessionEpoch;
       let src = sessionSource, status = pipelineStatus;
       if (status !== 'Running') {
         try {
@@ -505,6 +510,10 @@ chrome.runtime.onConnect.addListener((port) => {
           if (s?.status === 'Running') { src = s.source || src; status = s.status; }
         } catch { /* 读不到快照就按内存态 */ }
       }
+      // 期间发生过停止/新会话：快照结论已作废，一条消息都不能再发。
+      // （"补停"不需要在这里兜：cleanupAll 尾部已给浮窗发过 STATUS_CHANGED(Stopped)，
+      //  浮窗侧据此自行 micHost.stop()，见 floating.ts 的 P2-B2 分支。）
+      if (sessionEpoch !== epochAtEntry) return;
       // P2-B2：对账要按**最终** status 分流。以前只补 START —— 而"停止令"在浮窗端口缺失的
       // 窗口里会被 sendToFloating 静默丢弃（没端口就直接 return），于是 SW 回收/浮窗重连
       // 退避期间停止会话后，麦克风一直热着（指示灯常亮、MIC_CHUNK 被丢弃），下一场会话

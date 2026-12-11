@@ -293,7 +293,11 @@ export async function probeHelper(
     const [sessionPort, preferredPort] = await Promise.all([storedPort(), storedPreferredPort()]);
     // 内存兜底：写 storage 失败时（隐私模式/配额），手填的端口至少本次会话内还算数，
     // 否则"存不下 → 下次不探 → 同一个框弹回来"的循环会以更隐蔽的方式复活（复审 minor-5）。
-    ports = probePortsFor(sessionPort, preferredPort ?? memoryPreferredPort, opts.full === true);
+    // C-4：优先级反过来 —— **内存优先**。memoryPreferredPort 只在"本次页面生命周期内用户
+    // 手填过"时非空，而 saveHelperPreferredPort 是先写内存再写 storage，所以它天然至少与
+    // storage 一样新。以前 storage 旧值在前，写失败时用户刚填的新端口会被旧值挡住 →
+    // "存不下 → 下次仍只探旧端口 → 离线框弹回"的循环在该子情形里依然成立。
+    ports = probePortsFor(sessionPort, memoryPreferredPort ?? preferredPort, opts.full === true);
   }
   // 带令牌探测是**必须**的：助手侧 `paired` 的语义是"本次请求带的令牌是否有效"
   // （server.py handle_pair_info + _token_from_request），不带令牌恒为 false —— 那样每次打开
@@ -321,14 +325,19 @@ let memoryPreferredPort: number | undefined;
 export async function loadHelperPreferredPort(): Promise<number | undefined> {
   // P3-4b：与 probeHelper 的内存兜底一致 —— 隐私模式/配额导致 storage 写失败时，
   // 手填端口只在内存里，这里不回退就会让离线框的预填值凭空消失。
-  return (await storedPreferredPort()) ?? memoryPreferredPort;
+  // C-4：同样改为**内存优先**（见 probeHelper 的注释）：内存值只在本次页面生命周期内
+  // 用户手填过时才存在，天然是最新意图；storage 里的可能是更早的旧端口。
+  return memoryPreferredPort ?? (await storedPreferredPort());
 }
 
 async function storedPreferredPort(): Promise<number | undefined> {
   try {
     const r = await storage.get(PREFERRED_PORT_KEY);
     const value = r?.[PREFERRED_PORT_KEY];
-    return typeof value === 'number' && value > 0 ? value : undefined;
+    // C-3：与 storedPort（上方）和 helper-ports.helperPorts 同口径 —— 必须是 [1, 65535] 的
+    // 整数。旧数据/被手改的 storage 里可能是 0.5、70000、字符串或 NaN，拿去做探测只会
+    // 白打一次请求（甚至让 URL 拼出非法端口）。
+    return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : undefined;
   } catch {
     return undefined;
   }

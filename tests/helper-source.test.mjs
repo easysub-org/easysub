@@ -167,6 +167,40 @@ test('P3-2：onPcm 抛错不会冒到 ws.onmessage（坏帧只丢一帧，不打
   src.stop();
 });
 
+// ================= C-3 / C-4：手填端口的校验口径与优先级 =================
+// 坑（执行顺序）：C-3 必须在**任何 saveHelperPreferredPort 之前**跑 —— C-4 之后内存优先，
+// 一旦有别的用例先写过 memoryPreferredPort，storage 里的非法值就会被合法内存值掩盖，
+// 这条用例就观察不到 storedPreferredPort 的校验了（本文件里只有 P3-4b 会写内存）。
+test('C-3：手填端口只接受 [1, 65535] 的整数（0.5 / 70000 / 字符串一律忽略）', async (t) => {
+  const realGet = platform.storage.get;
+  t.after(() => { platform.storage.get = realGet; });
+  // 键名与 src/helper.ts 的 PREFERRED_PORT_KEY 一致（未导出，故写字面量）
+  const cases = [
+    [0.5, undefined, '小数（拿去拼 URL/探测都不合法）'],
+    [70000, undefined, '越上界'],
+    [0, undefined, '0 不是合法端口'],
+    ['9000', undefined, '字符串不做隐式转换'],
+    [Number.NaN, undefined, 'NaN'],
+    [1, 1, '下界合法'],
+    [65535, 65535, '上界合法'],
+  ];
+  for (const [stored, expected, label] of cases) {
+    platform.storage.get = async () => ({ helperPreferredPort: stored });
+    assert.equal(await loadHelperPreferredPort(), expected, label);
+  }
+});
+
+test('C-4：storage 里是旧端口、内存里是刚填的新端口 → 内存优先', async (t) => {
+  const realGet = platform.storage.get;
+  const realSet = platform.storage.set;
+  t.after(() => { platform.storage.get = realGet; platform.storage.set = realSet; });
+  platform.storage.get = async () => ({ helperPreferredPort: 8790 });   // storage 里是旧值
+  platform.storage.set = async () => { throw new Error('quota'); };    // 新值没写进去（隐私模式/配额）
+  await saveHelperPreferredPort(9011);                                  // 先写内存、再写 storage（失败）
+  assert.equal(await loadHelperPreferredPort(), 9011,
+    '内存里的最新意图必须优先（否则"存不下 → 下次仍探旧端口 → 离线框弹回"的循环复活）');
+});
+
 test('P3-4b：storage 写失败时，手填端口仍能从内存读回（离线框预填不丢）', async (t) => {
   const realGet = platform.storage.get;
   const realSet = platform.storage.set;

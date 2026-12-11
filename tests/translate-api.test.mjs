@@ -450,6 +450,25 @@ test('A3（入口 3/3）：测试翻译成功（finishTranslateTest ok）后立�
   assert.equal(e2.engine.translateBackoffMs, 30000, '失败不该复位退避（否则会变成无效重试风暴）');
 });
 
+test('遗留项：测试翻译成功后要复位 translateWarned（否则队列被"缺模型"分支再清空）', (t) => {
+  const { engine, sent } = makeEngine();
+  t.after(() => stopEngine(engine));
+  // 场景：本场曾因缺模型置位（pumpTranslate 会把入队任务"只记账不提交"地清空），
+  // 用户随后走「测试翻译」把模型修好 —— 这条路径不走 TRANSLATION_SETTINGS_LIVE /
+  // 模型导入，所以告警门只能由 finishTranslateTest(ok) 自己复位。
+  engine.translateWarned = true;
+  engine.translateBackoffMs = 30000;
+  engine.translateNextAttemptAt = Date.now() + 30000;
+  engine.transQueue.push({ kind: 'final', seq: 4, text: 'hello', at: Date.now() });
+  engine.finishTranslateTest({ ok: true, text: 'Hi' });
+  assert.equal(engine.translateWarned, false,
+    '告警门必须复位（与 notifyTranslationModelImported 同口径）');
+  assert.equal(engine.translateBackoffMs, 500);
+  assert.equal(engine.translateNextAttemptAt, 0);
+  assert.ok(sent.some((m) => m.type === 'TRANSLATE'),
+    '复位后 recoverGaveUp 重排的任务必须真的提交（以前被 pumpTranslate 的缺模型分支清空）');
+});
+
 test('A6：已交付定稿的句子不再重复进 backlog（旧守卫拿译文比原文，恒不成立）', (t) => {
   const { engine } = makeEngine();
   t.after(() => stopEngine(engine));

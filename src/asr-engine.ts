@@ -629,6 +629,16 @@ export class AsrEngine {
     for (const k of this.lastFinalTexts.keys()) {
       if (k < seq - AsrEngine.BACKLOG_MAX - 2) this.lastFinalTexts.delete(k);
     }
+    // C-2：finalDoneBySeq 必须按**同一个窗口**裁剪（以前只增不减，~50B/句无界增长）。
+    // 语义核对（为什么不会因此多补出旧句）：被裁掉的 seq 早已超出可补投窗口 ——
+    //   · translateBacklog 的两处调用点传的都是窗口内的句子（本函数传 lastFinalTexts 里的
+    //     上一句；setTranslateApiSettings 传当前 prevSentence）；
+    //   · "待补"账本（gaveUpTextBySeq / gaveUpFinalBySeq）自己有容量上限，且
+    //     rememberMissedSentence 只由当前句/队列里的任务触发。
+    // 所以 `finalDoneBySeq.has(seq)` 对旧 seq 不再早退，不会改变行为（那句本来就补不到）。
+    for (const k of this.finalDoneBySeq) {
+      if (k < seq - AsrEngine.BACKLOG_MAX - 2) this.finalDoneBySeq.delete(k);
+    }
     this.sink.toDisplay({ type: 'OVERLAY_TEXT', prev: this.prevSentence, current: '' });
     this.sink.toDisplay({ type: 'SENTENCE_DONE', text: this.prevSentence, isFinal: true, seq });
     this.sink.toPanel({ type: 'SENTENCE_DONE', text: this.prevSentence, seq });
@@ -1023,6 +1033,11 @@ export class AsrEngine {
     // 测试**成功**说明配置/模型现在是通的：把失败退避复位，别让用户带着"刚测通"的配置
     // 再白等最多 30 秒（A3）。失败不动退避（失败仍在持续，保持既有节流）。
     if (r.ok) {
+      // 遗留项（终审）：告警门也要复位，与 notifyTranslationModelImported 同口径。
+      // 否则本场曾因缺模型置过 translateWarned=true 的会话，即使测试已通过，
+      // pumpTranslate 的"缺模型"分支仍会把 recoverGaveUp 刚重排的队列再清空（只记账不提交）
+      // → 本场仍不出译文，与"测试通过会自动补译该句"的提示自相矛盾。
+      this.translateWarned = false;
       this.resetTranslateBackoff();
       this.recoverGaveUp();   // A8：测试通过说明配置现在能用 → 把已放弃的句子补回来
       this.pumpTranslate();
