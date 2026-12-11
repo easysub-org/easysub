@@ -417,9 +417,11 @@ const hooks: PanelHostHooks = {
   // 所以这两件事都必须在点击任务的最前面做掉。
   async prepareStart(source) {
     syncSubtitleOpenFlag();
-    // 台账 B-1：先记下"这次启动之前是否已经有窗口"。只有本次新开/重建的窗口才允许在
-    // 启动夭折时被回收。每轮 prepareStart 都重置标记，避免上一轮的成功残留影响本轮。
-    const hadWindow = onSubtitleWindowRef() != null;
+    // 台账 B-1/F6：记下进入时的窗口引用（可能是 null、可用的旧窗、或已被导航走的旧窗）。
+    // 判据改成**引用比较**：只有"openSubtitleWindow 返回的不是进入时那个引用"才算本次新开。
+    // 这样"旧窗被导航走 → openSubtitleWindow 内部关掉它并新开"也能正确识别为本次开的，
+    // 启动夭折时可以回收；而可复用的旧窗（引用相同）不会被误关。每轮重置标记。
+    const before = onSubtitleWindowRef();
     openedByStart = false;
     // 环境门卫必须排在**取音频之前**：sherpa 的 wasm 需要 SharedArrayBuffer（只在
     // crossOriginIsolated 下可用）。面板里的那道检查在 prepareStart 之后才跑，若这里
@@ -430,7 +432,7 @@ const hooks: PanelHostHooks = {
     // （释放已预取的流、不开无声会话），而不是让用户对着面板猜。
     if (subtitleWantOpen) {
       const w = openSubtitleWindow();
-      openedByStart = !!w && !hadWindow;
+      openedByStart = !!w && w !== before;
       if (!w) return { displayUnavailable: true };
     }
     void primeSubtitlePrefs();

@@ -620,9 +620,10 @@ async function applyLang() {
   // 中文界面下读屏把这两处念成英文。这里按语言刷新（与 searchInput 的既有做法一致）。
   selSource.setAttribute('aria-label', tr('audioSource'));
   $('exportFormat').setAttribute('aria-label', tr('exportLabel'));
-  // 台账 X7：页面标题也要跟着语言走 —— Web 版的浏览器标签页会一直显示"易字幕 Web"
-  //（扩展 popup 没有可见标题栏，同一条赋值对它无害）。
-  document.title = tr('webPageTitle');
+  // 台账 X7：页面标题也要跟着语言走 —— Web 版的浏览器标签页会一直显示"易字幕 Web"。
+  // 台账 F9：扩展 popup 没有可见标题栏，且写 document.title 会改写宿主标签页标题的语义，
+  // 因此只在 Web 版设置。
+  if (!IS_EXTENSION) document.title = tr('webPageTitle');
   // 坑：sourceDesc 静态块已被音源下拉替换（#sourceDesc 元素不存在），
   // 此处必须同步删除旧赋值，否则 null.textContent 抛错会中断整个 applyLang
   // 坑：这三项必须走可选访问。纯 Web 版会把"当前标签页"选项从下拉里摘掉，
@@ -1404,8 +1405,13 @@ function buildExport(): { name: string; content: string; mime: string } {
   }
   // txt
   const lines = entries.map(e => {
-    // 台账：与列表显示口径一致 —— 会话零点之前的条目不给时标
-    const t = baseTs && e.ts >= baseTs ? `[${fmtClock(e.ts - baseTs)}] ` : '';
+    // 台账：与列表显示口径一致 —— 会话零点之前的条目不给时标；
+    // 台账 F3：偏移超过 60 分钟且处于纯历史浏览回退路径时不给时标（真实会话时长照常显示）
+    const offsetSec = baseTs && e.ts >= baseTs ? (e.ts - baseTs) / 1000 : null;
+    // null = 该条没有本会话时标（legacy ts=0 / 会话零点之前的旧记录）：不给时标
+    const t = offsetSec !== null && (offsetSec <= MAX_TS_OFFSET_SEC || sessionTsOrigin > 0)
+      ? `[${fmtClock(offsetSec * 1000)}] `
+      : '';
     return t + e.text + (withTr && e.tr ? '\n' + e.tr : '');
   });
   return { name: `easysub-${stamp()}.txt`, mime: 'text/plain', content: lines.join('\n\n') };
@@ -1522,6 +1528,10 @@ let logsClearedAt = 0;
 //: 日志保留上限：内存数组、计数与 DOM 节点共用同一个值（台账：DOM 曾用 520、内存 500，
 //: 两条路径行数/计数不一致）。renderLogs 按 visibleLogs() 全量重建，天然 ≤ 此值。
 const LOG_KEEP = 500;
+//: 台账 F3：时标偏移超过 60 分钟的条目不显示时标。纯历史浏览（没有本次会话 startedAt）
+//: 时零点回退到"历史首条"，最新句会出现 [980:12] 这类巨大偏移——没有信息量、还很难看；
+//: 隐藏比显示误导性的巨大偏移更诚实（本次会话内不会触发：偏移就是会话时长）。
+const MAX_TS_OFFSET_SEC = 60 * 60;
 
 /** 面板本地记录（**始终**记，与日志窗是否打开无关）。 */
 function pushLocalLog(level: string, source: string, message: string,
@@ -1550,19 +1560,27 @@ function pushLocalLog(level: string, source: string, message: string,
 //: 待追加的日志行 + 每帧只刷一次（日志密集时（跟句翻译）避免每条都触发一次重排）。
 let logPending: PanelLog[] = [];
 let logRaf = 0;
+//: 台账 F7：取消函数必须与排程时用的 API 配套。以前取消时按"cancelAnimationFrame 是否
+//: 存在"选 API，但排程可能已走了 setTimeout 兜底 —— id 空间不同，取消会无效（清不掉旧行，
+//: 重建后重复追加）。现在排程时同时记录用哪种取消。
+let logRafCancel: ((id: number) => void) | null = null;
 
 function queueLogAppend(entry: PanelLog) {
   logPending.push(entry);
   if (logRaf) return;
   const flush = () => {
     logRaf = 0;
+    logRafCancel = null;
     const batch = logPending;
     logPending = [];
     appendLogRows(batch);
   };
-  logRaf = typeof requestAnimationFrame === 'function'
+  // 只有 rAF 与 cancelAnimationFrame 同时可用才走 rAF（否则取消不了）
+  const useRaf = typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function';
+  logRaf = useRaf
     ? requestAnimationFrame(flush)
     : (setTimeout(flush, 16) as unknown as number);
+  logRafCancel = useRaf ? cancelAnimationFrame : clearTimeout;
 }
 
 /** 增量追加若干行（比整表重建便宜得多）。返回是否真的插入了。 */
@@ -1620,9 +1638,10 @@ function renderLogs(): void {
   // logCount 与可见行数不一致。切筛选/切语言/GET_LOGS 回包重渲都会走到这里。
   logPending = [];
   if (logRaf) {
-    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(logRaf);
-    else clearTimeout(logRaf);
+    // 台账 F7：用排程时记录的取消函数（rAF/setTimeout 的 id 空间不同，不能猜）
+    if (logRafCancel) logRafCancel(logRaf);
     logRaf = 0;
+    logRafCancel = null;
   }
   const rows = visibleLogs();
   // 独立审查 B7：以前每次渲染都重建全部节点并无条件滚到底 —— 用户想往上翻历史会被每条新
@@ -1669,7 +1688,7 @@ function openLogs(): void {
     if (gen !== logsClearedAt) return;
     const entries = Array.isArray(resp?.entries) ? resp.entries : [];
     if (entries.length) {
-      mergeLogs(entries.slice(-500));
+      mergeLogs(entries.slice(-LOG_KEEP));
       renderLogs();
     }
   }).catch(() => {});
@@ -1687,9 +1706,10 @@ function clearLogs(): void {
   // 否则点完"清空"旧行又会冒出来（计数 0 与可见行数矛盾）。
   logPending = [];
   if (logRaf) {
-    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(logRaf);
-    else clearTimeout(logRaf);
+    // 台账 F7：用排程时记录的取消函数（rAF/setTimeout 的 id 空间不同，不能猜）
+    if (logRafCancel) logRafCancel(logRaf);
     logRaf = 0;
+    logRafCancel = null;
   }
   // 作废在途的 GET_LOGS 响应：否则"打开后立刻清空"时，已经发出、稍后才 resolve 的那份
   // 会把它 mergeLogs 回来（看起来清空没生效、老日志又活了）。独立审查 B9。
@@ -2649,9 +2669,13 @@ function renderEntryHtml(entry: TranscriptEntry, q?: string): string {
   let html = '';
   if (chkShowTs.checked && entry.ts > 0 && origin > 0 && entry.ts >= origin) {
     const sec = Math.max(0, Math.round((entry.ts - origin) / 1000));
-    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
-    const ss = String(sec % 60).padStart(2, '0');
-    html += `<span class="entry-ts">[${mm}:${ss}]</span> `;
+    // 台账 F3：纯历史浏览的回退零点下会出现巨大偏移，超过 60 分钟就不显示时标。
+    // 本次会话有 startedAt 时，大偏移就是真实会话时长（如 1 小时以上），有信息量，照常显示。
+    if (sec <= MAX_TS_OFFSET_SEC || sessionTsOrigin > 0) {
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+      const ss = String(sec % 60).padStart(2, '0');
+      html += `<span class="entry-ts">[${mm}:${ss}]</span> `;
+    }
   }
   html += (q ? highlightEntry(entry.text, q) : escapeHtml(entry.text));
   // 译文：独立一行小字（蓝灰），由历史设置开关控制显隐
@@ -3278,12 +3302,11 @@ onMessageFromHost((msg) => {
           ? [...transcriptEntries].reverse().find(e => e.seq === seq && !e.tr)
           : undefined;
         if (!target) {
-          const last = transcriptEntries[transcriptEntries.length - 1];
-          // 台账：与 transcript-store.ts 口径对齐（那里是 arr.find(e => e.seq === undefined
-          // && !e.tr)）：seq>0 精确匹配失败时，只有末条是**无 seq 的 legacy 条目**且无译文
-          // 才回退；末条若是 seq 更大的新句，宁可放弃也不能把旧译文错挂到它身上。
-          const isLegacy = !!last && (last.seq === undefined || last.seq === 0);
-          if (isLegacy && !last!.tr) target = last;
+          // 台账 F4：与 transcript-store.ts:96 完全同口径 —— 找**最早一条**无 seq 且无译文的
+          // legacy 条目（storage 层也是挂"最早缺口"，不是末条）。两侧一致后，storage 挂上的
+          // 译文面板界面也能立即显示，不会出现"界面丢弃、刷新后才冒出来"。
+          // 带 seq 的条目即使匹配失败也绝不回退（否则会错挂到更新的句子上）。
+          target = transcriptEntries.find(e => (e.seq === undefined || e.seq === 0) && !e.tr);
         }
         if (target) {
           target.tr = String(msg.text);
