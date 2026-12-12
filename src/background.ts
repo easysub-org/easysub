@@ -28,6 +28,8 @@ let captureTabId: number | null = null;
 let sessionSource: 'tab' | 'system' | 'mic' | 'helper' | 'page' = 'tab';
 /** 页面采音（source='page'）的内容脚本端口集合：会话结束/切换时统一断开。 */
 const pageAudioPorts = new Set<any>();
+/** 页面采音最近一次"重注入"的时间：导航与端口断开会各触发一次，用它在 1.5s 内去重。 */
+let lastPageReinjectAt = 0;
 // 麦克风采集的宿主是悬浮字幕窗（可见扩展页）：Chrome 不允许 offscreen 文档做
 // getUserMedia 音频采集（报 NotAllowedError，权限气泡也无从展示），而系统音频的
 // getDisplayMedia 选择器是特批例外——所以 mic 模式的音频轨只能在悬浮窗里拿。
@@ -1416,6 +1418,31 @@ async function startRecognition(msg: any, respond: () => void) {
   }
 }
 
+// 页面采音：**重新注入内容脚本并恢复采集**（幂等；会话已停/音源已换/标签页已变时直接返回）。
+// 远端实现，调用点只剩一个：内容脚本端口断开后的兜底（onDisconnect，延迟 800ms）。
+// 导航路径（onUpdated complete）由 restartPageAudio 收口 —— 它走 startPageAudioCapture，
+// 守卫/重试/会话代次/ignored 检测更完整；两条路径共用 lastPageReinjectAt 去重，
+// 同一次导航不会重复注入。
+async function reinjectPageAudio(tabId: number, reason: string): Promise<void> {
+  if (pipelineStatus !== 'Running' || sessionSource !== 'page' || captureTabId !== tabId) return;
+  // 去重：同一次导航会同时命中"onUpdated complete"与"端口断开"两条路，1.5s 内只做一次
+  const now = Date.now();
+  if (now - lastPageReinjectAt < 1500) return;
+  lastPageReinjectAt = now;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['page-audio.js'] });
+    if (pipelineStatus !== 'Running' || sessionSource !== 'page' || captureTabId !== tabId) return;
+    // 带会话代次（与 startPageAudioCapture 同口径）：不带的 START 不会推进内容脚本的
+    // state.epoch —— 迟到的旧 STOP 重试会把它停掉（快速停止→开始竞态）。导航重注入
+    // 属于"当前会话的继续"，epoch 语义必须与首次 START 一致。
+    await chrome.tabs.sendMessage(tabId, { type: 'PAGE_AUDIO_START', epoch: sessionEpoch });
+    logLine('info', 'app', `[页面采音] ${reason} → 已重新注入并恢复采集`);
+  } catch (e: any) {
+    logLine('error', 'app', `[页面采音] ${reason} → 重注入失败: ${e?.message || e}`);
+    sendToPopup({ type: 'ERROR', message: `页面采音恢复失败: ${e?.message || e}` });
+  }
+}
+
 // 页面采音端口：内容脚本（每帧一个）→ 只接受**当前采集标签页**的音频块 → 转投 offscreen。
 // 为什么用 Port 而不是 sendMessage：每 40–90ms 一块，Port 省去反复序列化消息头，
 // 也天然提供"会话结束时断开"的生命周期信号（见 cleanupAll 的 wasPage 分支）。
@@ -1423,7 +1450,16 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'page-audio') return;
   const tabId = (port.sender as any)?.tab?.id ?? null;
   pageAudioPorts.add(port);
-  port.onDisconnect.addListener(() => { pageAudioPorts.delete(port); });
+  port.onDisconnect.addListener(() => {
+    pageAudioPorts.delete(port);
+    // 兜底：内容脚本被销毁（整页导航 / 页面崩溃 / 被回退缓存丢掉）会断开端口，而 page 音源
+    // 没有 MediaStream track 可以兜底。这里补一次重注入（延迟一点，等新页面稳定；
+    // 失败只记日志、不重试 —— 避免在 chrome:// 之类无法注入的页面里刷屏成环）。
+    if (sessionSource === 'page' && pipelineStatus === 'Running' && tabId != null && tabId === captureTabId) {
+      const targetTab = tabId;
+      setTimeout(() => { void reinjectPageAudio(targetTab, '内容脚本已断开'); }, 800);
+    }
+  });
   port.onMessage.addListener((m: any) => {
     if (m?.type === 'PAGE_AUDIO_CHUNK') {
       // 只收当前会话、当前标签页的块：防止切换音源/换标签页后旧内容脚本继续喂音频
@@ -1793,6 +1829,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     // 否则表现为"字幕层回来了、但再也不出字幕"（用户实测）。
     // 注入策略由 restartPageAudio/startPageAudioCapture 统一决定（优先所有帧以覆盖同源 iframe，
     // 失败回退主帧）；这里不再写死"只主帧"。
+    // 坑（远端审查 #1 抓到的幽灵会话）：整页导航会销毁旧内容脚本——音频图随之消失、Port
+    // 断开，而 page 音源没有 MediaStream track 可 watch（tab/system 有 track ended 兜底）。
+    // 一次调用同时覆盖"重新注入音频脚本"与"确保字幕层回来"（restartPageAudio 内部走
+    // startPageAudioCapture 的守卫/重试/epoch 语义，是两版实现里更完整的一份）。
+    // 远端新增的"端口断开兜底重注入"（onDisconnect 侧，见 page-audio 端口监听器）与本
+    // complete 触发点由 1.5s 去重互斥，两条路径并存不重复注入。
     void restartPageAudio(tabId);
     // 坑（独立审查 m3）：以前无条件 visible:true —— 用户"隐藏字幕"的选择会在页面导航后
     // 被静默撤销，而 storage 里的 overlayVisible 仍是 false（勾选态与实际显示分叉）。
