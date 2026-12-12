@@ -395,6 +395,10 @@ setSessionLifecycleHooks({
     setSubtitleWanted(visible); // 宿主据此区分"用户想隐藏字幕"与"显示端意外消失"
     const chk = document.getElementById('chkOverlay') as HTMLInputElement | null;
     if (chk && chk.checked !== visible) chk.checked = visible;
+    // 台账（第七轮）：与扩展版对齐 —— 会话空闲时勾选「显示字幕」只记偏好，**不立即开关窗**
+    //（面板提示说的是"下次开始时生效"）；START 时 prepareStart 会按这个意图开窗。
+    // 会话运行中仍立即生效：那是用户在找/藏字幕的主路径。
+    if (!isSessionActive()) return;
     if (visible) {
       openSubtitleWindow();
       // 重新显示字幕时若会话还在跑，要把面板重新让开：隐藏那一步已经把几何还原了

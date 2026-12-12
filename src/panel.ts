@@ -3064,14 +3064,18 @@ function buildTranslateNotice() {
 }
 
 async function refreshTranslateStatus() {
+  // 台账（第七轮）：记录**发起时**的来源。await 期间用户可能切到 API —— 落地前必须重新核对，
+  // 否则旧"内置模型已就绪/缺失"的结果会覆盖新的 API 状态行（并发切来源时必现）。
+  const src = activeTranslateSource();
   // 盲审 minor：API 来源下"未选择翻译模型"是**内置模型**的常态，显示出来与用户所选矛盾。
-  if (activeTranslateSource() === 'api') {
+  if (src === 'api') {
     translateStatus.textContent = tSync(currentLang, 'tapiStatus')
       .replace('{m}', translateApiFromUi().model || '—');
     return;
   }
   try {
     const keys = await listModelKeys();
+    if (activeTranslateSource() !== src) return;   // 来源已变：丢弃本次结果
     // 只数翻译模型文件：同一个 IndexedDB 里还存着 ASR 的 __asr_wasm_data，
     // 按 keys.length 判断会把"只装了识别模型"误报成"翻译模型已就绪"。
     const translateKeys = keys.filter(k => k.includes('opus-mt'));
@@ -3080,6 +3084,7 @@ async function refreshTranslateStatus() {
       ? tSync(currentLang, 'modelLoaded').replace('{n}', String(translateKeys.length))
       : tSync(currentLang, 'modelMissing');
   } catch {
+    if (activeTranslateSource() !== src) return;   // 来源已变：连错误状态也不要写
     hasTranslateModel = false;
     translateStatus.textContent = tSync(currentLang, 'modelMissing');
   }
@@ -3301,11 +3306,12 @@ onMessageFromHost((msg) => {
         let target = seq > 0
           ? [...transcriptEntries].reverse().find(e => e.seq === seq && !e.tr)
           : undefined;
-        if (!target) {
-          // 台账 F4：与 transcript-store.ts:96 完全同口径 —— 找**最早一条**无 seq 且无译文的
-          // legacy 条目（storage 层也是挂"最早缺口"，不是末条）。两侧一致后，storage 挂上的
-          // 译文面板界面也能立即显示，不会出现"界面丢弃、刷新后才冒出来"。
-          // 带 seq 的条目即使匹配失败也绝不回退（否则会错挂到更新的句子上）。
+        if (!target && seq <= 0) {
+          // 台账 F4：无 seq 的旧消息保留 legacy FIFO 兜底 —— 找**最早一条**无 seq 且无译文的
+          // 条目（与 storage 层"最早缺口"同一策略）。
+          // 台账（第七轮）：**seq>0 精确匹配失败时绝不回退到 legacy 条目**。有 seq 的译文挂到
+          // legacy 句永远是错挂（尤其本文件的 seq 回绕处理会抹掉本场条目的 seq，让它们看起来
+          // 像 legacy）。放弃只是这一条译文不显示；错挂是永久污染。
           target = transcriptEntries.find(e => (e.seq === undefined || e.seq === 0) && !e.tr);
         }
         if (target) {

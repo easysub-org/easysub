@@ -118,6 +118,10 @@ export class Overlay {
     lastDx: number; lastDy: number;
   } | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 叠层实例的代次（第七轮）：异步偏好读取（storage.get）完成后必须校验它。
+   *  create/destroy 快速切换时，迟到回调会把消息写入的新状态覆盖回旧偏好，
+   *  也会把样式写进新创建的 prevEl/textEl。0 = 尚未 create。 */
+  private createGen = 0;
   /** 位置/尺寸持久化的 ResizeObserver（台账 P2-2）。必须持有引用并在 destroy 里 disconnect：
    *  它强引用被观察的元素，摘掉 DOM 后若不断开，observer 与整棵叠层子树都无法回收。 */
   private ro: ResizeObserver | null = null;
@@ -163,6 +167,8 @@ export class Overlay {
     // 只把 this.overlay 置空会留下陈旧引用，addLatencyIndicator 以为“已挂载”而永久跳过，
     // 重建后的字幕层再也没有延迟指示灯。
     if (this.overlay) this.destroy();
+    // 台账（第七轮）：本次创建的代次。destroy 也会自增（在途回调随之作废）。
+    const gen = ++this.createGen;
     const overlay = document.createElement('div');
     overlay.id = 'tmspeech-overlay';
     this.overlay = overlay;
@@ -214,6 +220,8 @@ export class Overlay {
     }).catch(() => {});
 
     storage.get('tmspeech_prefs').then(r => {
+      // 台账（第七轮）：迟到的旧回调不能覆盖新状态/写进新节点
+      if (gen !== this.createGen || !this.overlay) return;
       const prefs = (r['tmspeech_prefs'] as any) || {};
       this._showPrev = prefs.showPrev !== false;
       this._prevOpacity = (prefs.prevOpacity ?? 35) / 100;
@@ -255,6 +263,8 @@ export class Overlay {
     this.stackEl.appendChild(this.stackInner);
     overlay.appendChild(this.stackEl);
     storage.get(['tmspeech_prefs', 'tmspeech_lang']).then(r => {
+      // 台账（第七轮）：同上，迟到回调不得改写新节点的样式/语言基线
+      if (gen !== this.createGen || !this.overlay) return;
       const prefs = (r['tmspeech_prefs'] as any) || {};
       // 若期间已收到 SET_LANG，保留更新的语言（这次 storage 读取可能早于切换发起）。
       if (!this._langFromMessage) this._lang = (r['tmspeech_lang'] as string) || 'zh_CN';
@@ -360,6 +370,8 @@ export class Overlay {
   }
 
   destroy() {
+    // 台账（第七轮）：作废在途的异步偏好读取（create 里捕获的 gen 与之比对）
+    this.createGen++;
     // 台账 P2-2：observer 强引用被观察元素，必须先断开再摘 DOM —— 否则每次
     // OVERLAY_TOGGLE 的 hide/show 都会泄漏一份 observer + 整棵叠层子树。
     this.ro?.disconnect();
