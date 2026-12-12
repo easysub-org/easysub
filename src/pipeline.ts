@@ -112,6 +112,10 @@ export class Pipeline {
       try { this.events.onTextChanged(clean); } catch (e) { log('onTextChanged 异常: ' + e); }
     }
 
+    // 已知边界（终审待确认，暂不改行为）：`isEndpoint` 只在 clean 非空时才 reset 流。
+    // 若 sherpa 的 IsEndpoint 在"0 个有效 token"时也可能返回 true，端点标志会滞留到下一句
+    // —— 但那需要在真机上确认 IsEndpoint 的空文本语义后再决定是否改为无条件 reset，
+    // 贸然改动可能改变正常路径的出句时机（本仓无法离线验证）。
     if (isEndpoint && clean) {
       log('句完成: "' + clean + '"');
       // 坑：onSentenceDone 里会同步跑 WASM 标点恢复（addPunct 的异常以裸指针形式抛出）。

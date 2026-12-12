@@ -290,6 +290,8 @@ async function openFloating(): Promise<void> {
 }
 
 async function openFloatingOnce(): Promise<void> {
+  // P3：建窗是异步的（windows.create），途中用户可能已经停止 —— 记下入口代次用于收尾判定。
+  const epochAtEntry = sessionEpoch;
   // 已开着就聚焦；窗口 id 失效（用户手动关闭后 storage 之外的陈旧引用）则重建
   if (floatingWinId != null) {
     try { await chrome.windows.update(floatingWinId, { focused: true }); return; } catch { floatingWinId = null; }
@@ -307,6 +309,14 @@ async function openFloatingOnce(): Promise<void> {
   const win = await chrome.windows.create({
     url: 'floating.html', type: 'popup', width: 780, height: 240,
   });
+  // P3：建窗途中会话已被停止（cleanupAll 已经做出"该关窗"的结论）→ 新窗口若留下，就是
+  // 一个没有任何会话的空浮窗（点停止也只会再走一次 cleanupAll）。与 closeFloating 的
+  // "代次变过 + 已停"守卫同口径：**只有确实没在跑**才回收；新会话已接管（Running）时
+  // 不动这个窗口 —— 它正是新会话的显示端。
+  if (sessionEpoch !== epochAtEntry && pipelineStatus !== 'Running') {
+    try { if (win?.id != null) await chrome.windows.remove(win.id); } catch { /* 已被关闭 */ }
+    return;
+  }
   floatingWinId = win?.id ?? null;
   persistFloatingWin();
 }
@@ -1098,6 +1108,11 @@ function cleanupAll() {
   // 用户也可能一直不点 —— 到点无论如何收掉，否则冻结字幕框永久留在页面上。
   // 与上面 300ms 补藏同一判据：该标签页正在跑新会话时绝不能藏（那是新字幕层）。
   if (tabId != null && keepDisplayForNotice) {
+    // P3：覆盖前**先撤旧句柄**。keepNoticeDebt 让路时旧定时器仍然挂着（它的闭包 tabId 是
+    // 旧页），而旧回调一进函数就无条件 `noticeHideTimer = null` —— 不撤掉的话，它到点会把
+    // **新**句柄置 null（新定时器从此不可取消），noticeHideTabId 也会被一起清掉。
+    // 两页欠账同时挂单句柄是既有设计（P2-B1 的让路逻辑已接受），这里只修"句柄丢失"不变式。
+    if (noticeHideTimer) clearTimeout(noticeHideTimer);
     noticeHideTabId = tabId;
     noticeHideTimer = setTimeout(() => {
       noticeHideTimer = null;

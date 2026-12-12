@@ -104,7 +104,14 @@ export class MicCapture {
     const abandon = () => {
       if (timer) clearInterval(timer);
       if (node) { try { node.port.onmessage = null; node.disconnect(); } catch { /* 已断开 */ } }
-      if (ctx) ctx.close().catch(() => {});
+      if (ctx) {
+        // 与 release() 同构（MC1）：close() 是异步的，必须把这次关闭记进 closing ——
+        // 否则紧随其后的 start() 会在旧上下文还没关完时就 new AudioContext()，触到
+        // Chrome 单文档的 AudioContext 上限直接抛错（用户只看到泛化的"麦克风采集失败"）。
+        const c = ctx.close().catch(() => {});
+        this.closing = c;
+        void c.finally(() => { if (this.closing === c) this.closing = null; });
+      }
       if (stream) stream.getTracks().forEach((t) => t.stop());
     };
     try {

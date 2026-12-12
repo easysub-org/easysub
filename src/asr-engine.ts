@@ -2036,7 +2036,9 @@ export function sentenceCase(text: string): string {
     const at = norm.search(/[A-Za-z]/);
     const head = norm.slice(0, at);
     const rest = norm.slice(at);
-    return head + rest.charAt(0).toUpperCase() + rest.slice(1).replace(/(^|\s)i(\s|$)/g, '$1I$2');
+    // 独立的 "i" → "I"：用**前瞻**而不是把尾随空白一起吃掉 —— 后者在连续出现时
+    //（"i i think"）只能改到第一个（前一个匹配把分隔空白消费掉了）。
+    return head + rest.charAt(0).toUpperCase() + rest.slice(1).replace(/(^|\s)i(?=\s|$)/g, '$1I');
   }).join(' ');
 }
 

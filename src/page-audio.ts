@@ -38,9 +38,11 @@ interface PageAudioState {
    *  attachedCount 只增不减（SPA 反复换播放器时 CPU/内存缓增）。
    *  可选：跨注入共享下来的旧 state 可能没有这个字段，访问处一律用 `||= new Set()` 迁移。 */
   sourceNodes?: Set<{ el: HTMLMediaElement; source: MediaElementAudioSourceNode }>;
-  /** 已回收过、**不可复活**的媒体元素：createMediaElementSource 对每个元素只能调用一次，
-   *  源节点一旦 disconnect 就再也接不回来（重连没有意义，再调 createMediaElementSource 只会抛）。
-   *  attach 据此直接跳过，避免每次 scan 都为同一个元素打一条失败 diag。
+  /** **确认不可重接**的媒体元素：只有 attach 真的抛过 "already connected"（该元素已被别处
+   *  createMediaElementSource 改道，每元素只能成功一次）才记进来，attach 据此直接跳过，
+   *  避免每次 scan 都白跑一遍并刷 diag。
+   *  语义注意（本轮收紧）：它**不再**表示"疑似离场"—— 离场元素由 reclaimDetached 只摘账本、
+   *  不断开连接，插回后仍然有声。
    *  WeakSet：不持有元素引用（元素仍可被回收）。
    *  可选：跨注入共享下来的旧 state 可能没有这个字段，访问处用 `||= new WeakSet()` 迁移。 */
   unrevivable?: WeakSet<HTMLMediaElement>;
@@ -150,15 +152,8 @@ async function ensureContext(): Promise<AudioContext | null> {
       state.workletReady = true;
       // 坑（WL1）：AudioWorklet 的 process() 抛错会被规范**永久停用**（节点输出恒静音、不可复活）。
       // 这条 worklet 同时是"旁路"，它一死页面视频/音频会整体变哑，而且没有任何报错。
-      // 清掉引用并置 workletReady=false：下一次 ensureContext（下次开始/媒体事件）会重建节点
-      // —— 至少让旁路可恢复，并在日志里留下一条可查的原因。
-      tap.onprocessorerror = () => {
-        if (state.tap !== tap) return;   // 已被更新的一次初始化接管
-        state.workletReady = false;
-        state.tap = null;
-        state.mix = null;
-        diag('worklet processor 异常停摆（页面音频旁路已失效），下次开始会重建');
-      };
+      // 处理见 installTapErrorHandler / rebuildTap：**只重建 tap，保留 ctx 与 mix**。
+      installTapErrorHandler(tap);
       diag(`worklet=ok ctx=${ctx.state} sr=${ctx.sampleRate}`);
       return ctx;
     } catch (e: any) {
@@ -179,6 +174,52 @@ async function ensureContext(): Promise<AudioContext | null> {
   // 装回 state.ctxInit —— 之后每次 ensureContext 都命中它直接返回 null，永不重试。
   void init.finally(() => { if (state.ctxInit === init) state.ctxInit = null; });
   return init;
+}
+
+/**
+ * 给 tap 挂"处理器崩溃"回调（WL1）。AudioWorklet 的 process() 抛错会被规范**永久停用**：
+ * 节点输出恒静音且不可复活 —— 而这条 worklet 同时是页面的**旁路**，它一死页面音视频整体
+ * 变哑、还不会有任何报错。所以必须有人接手重建。
+ * 回调是**任务级**的（可能连发多次）：重建时用 `state.tap === node` 判"我是不是当前那一份"，
+ * 避免同一次崩溃触发多次重建、或旧节点的迟到回调把新节点顶掉。
+ */
+function installTapErrorHandler(node: AudioWorkletNode) {
+  node.onprocessorerror = () => {
+    if (state.tap !== node) return;   // 已被更新的一次初始化/重建接管
+    rebuildTap(node);
+  };
+}
+
+/**
+ * worklet 崩溃后的**只重建 tap**（保留 ctx 与 mix）。
+ * 为什么不能像以前那样清掉 mix/tap、让 ensureContext 整条重建：旧路径会 close 旧 ctx，
+ * 而已接入元素的源节点全绑在那个 ctx 上 —— 它们**永久失效**，偏偏 `graphs.has(el)` 又让
+ * attach 早退，于是整页音频静默到刷新。这里 ctx/mix 原样保留，只把坏掉的 tap 换掉：
+ * 已接入元素的连接不受影响，旁路与采集立即恢复。
+ * 帧长参数与初始创建保持一致（frameSamples: 2048）。
+ */
+function rebuildTap(dead: AudioWorkletNode): void {
+  const ctx = state.ctx;
+  const mix = state.mix;
+  if (!ctx || !mix || state.tap !== dead) return;   // 总线已拆 / 已被别的重建接管
+  try {
+    const t = new AudioWorkletNode(ctx, 'page-audio-tap', { processorOptions: { frameSamples: 2048 } });
+    try { mix.disconnect(); } catch { /* 已断开 */ }
+    mix.connect(t);
+    t.connect(ctx.destination);   // 旁路：用户照常听见声音
+    t.port.onmessage = onFrame;
+    installTapErrorHandler(t);
+    state.tap = t;
+    state.workletReady = true;
+    try { dead.disconnect(); } catch { /* 已断开 */ }
+    diag('worklet processor 异常 → 已重建 tap（旁路与采集恢复）');
+  } catch (e: any) {
+    // 重建失败：退回旧路径（下次 ensureContext 会重建整条链）。**保留 mix** ——
+    // 已接入元素的源节点还连着它，拆掉只会让下次恢复更晚、且没有任何好处。
+    state.workletReady = false;
+    state.tap = null;
+    diag(`worklet 重建失败: ${e?.message || e}`);
+  }
 }
 
 function onFrame(e: MessageEvent): void {
@@ -210,54 +251,61 @@ function onFrame(e: MessageEvent): void {
 }
 
 async function attach(el: HTMLMediaElement): Promise<void> {
-  // 已回收过的元素不可复活（见 reclaimDetached）：直接跳过，别每次都白跑一遍
-  // ensureContext + 抛异常 + 打 diag。
+  // 已**确认不可重接**的元素（attach 真抛过 already-connected，见下方 catch）：直接跳过，
+  // 别每次都白跑一遍 ensureContext + 抛异常 + 打 diag。
   if (!state.running || state.graphs.has(el) || (state.unrevivable ||= new WeakSet()).has(el)) return;
   const ctx = await ensureContext();
   if (!ctx || !state.workletReady || state.graphs.has(el)) return;
   try {
+    // P3：**先判总线、再做不可逆操作**。createMediaElementSource 是永久改道（每元素只能成功
+    // 一次），而 onprocessorerror 的重建路径可能恰在上面 await 恢复后把 tap 换掉/置空 ——
+    // 先改道再抛"总线未就绪"，等于把这个元素永久报废。
+    const mix = state.mix;
+    const tap = state.tap;
+    if (!mix || !tap) throw new Error('音频总线未就绪');
     const source = ctx.createMediaElementSource(el);
     // 所有元素汇入**同一条混音总线** → 唯一的 worklet → destination：
     // ① 多元素不会各自发帧、互相交错；② 只跑一份 worklet；
     // ③ 旁路接回 destination（经 worklet 透传），用户照常听见声音。
-    if (!state.mix || !state.tap) throw new Error('音频总线未就绪');
-    source.connect(state.mix);
-    state.graphs.set(el, { node: state.tap, source });
+    source.connect(mix);
+    state.graphs.set(el, { node: tap, source });
     (state.sourceNodes ||= new Set()).add({ el, source });
     state.attachedCount = (state.attachedCount || 0) + 1;
     diag(`已接入媒体元素（累计 ${state.attachedCount}）`);
   } catch (e: any) {
-    // 常见原因：该元素已被别处 createMediaElementSource 过（每元素只能一次）
-    diag(`接入媒体元素失败: ${e?.message || e}`);
+    const m = String(e?.message || e);
+    // 只有"该元素已被别处 createMediaElementSource 过"（每元素只能一次）是**不可逆**的，
+    // 记进 unrevivable 停止重试；其它失败（总线未就绪、ctx 正在重建…）下次 scan/媒体事件
+    // 还能再试，绝不能拉黑。
+    if (/already connected|already been connected|different MediaElementSourceNode/i.test(m)) {
+      (state.unrevivable ||= new WeakSet()).add(el);
+    }
+    diag(`接入媒体元素失败: ${m}`);
   }
 }
 
 /**
- * 回收"已经被页面移除"的元素所对应的源节点（PA1）。
- * createMediaElementSource 是永久改道，元素离开 DOM 后不会再出声，但混音总线仍强引用它的
- * 源节点 → 媒体元素与解码器一起泄漏（SPA 反复换播放器时音频图只增不减）。
- * **只断开已离开页面的元素**：仍在页面里的必须保持连接。AudioContext 本身不动 —— 它是复用的。
+ * 回收"已经从页面移除"的元素**账目**（PA1 + 本轮保守化裁决）。
+ * 为什么需要它：createMediaElementSource 是永久改道，混音总线会一直强引用源节点 →
+ * 元素与解码器跟着泄漏（SPA 反复换播放器时音频图只增不减）。
  *
- * P2-2：回收时必须**同时删掉 state.graphs 的条目**，并把元素记进 `unrevivable`。
- * 不可逆语义（务必看清）：`createMediaElementSource()` 对每个元素只能成功一次，源节点
- * disconnect 之后**没有任何 API 能把它接回去**，再调一次只会抛
- * "HTMLMediaElement already connected previously to a different MediaElementSourceNode"。
- * 于是：
- *   · 不删 graphs → 同一元素被 SPA 临时摘出 DOM 又插回时，attach 会被 `graphs.has(el)`
- *     早退，元素从此**永久静音**（比泄漏更糟）；
- *   · 删了 graphs → 元素插回后 attach 会重新尝试 createMediaElementSource，必抛，
- *     由 attach 的 catch 兜住（只打一条 diag）——这是可接受的降级；
- *   · 记进 unrevivable → 连那条 diag 也不再重复，并把"该元素这辈子不可再接入"写进状态。
+ * **本轮裁决：不主动 disconnect 源节点**（比原报告的两阶段更保守）。
+ *  · 断开是**不可逆**的（每元素只能 createMediaElementSource 一次），而 SPA 常把同一个
+ *    元素"摘下 → 插回"（React 重挂、影院模式切换）。一瞬 `isConnected===false` 就断开，
+ *    会把它**永久静音** —— 比泄漏严重得多；
+ *  · 保留连接对已离场元素无害：worklet 在 stopped 时不上报，AudioContext 是复用的单例；
+ *  · 这里只摘账本（graphs + sourceNodes）：元素若被插回，源节点**仍然连着 mix**，声音与
+ *    采集都照旧；attach 会重试一次，若该元素确实已被别处改道（createMediaElementSource 抛
+ *    "already connected"），由 attach 的 catch 记进 `unrevivable` —— 黑名单语义是
+ *    **确认不可重接**，不再是"疑似离场"。
+ * 代价（知情接受）：永久离场的元素仍被 mix 引用、不会被回收；换来的是"绝不把仍在用的元素弄哑"。
  */
 function reclaimDetached(): void {
   const nodes = (state.sourceNodes ||= new Set());
-  const unrevivable = (state.unrevivable ||= new WeakSet());
   for (const entry of nodes) {
     if (entry.el.isConnected) continue;
-    try { entry.source.disconnect(); } catch { /* 已断开 / 上下文已关闭 */ }
-    // 图记录也要摘掉：否则元素插回 DOM 后 attach 会因 has(el) 早退 → 永久静音
+    // 图记录必须摘掉：否则元素插回 DOM 后 attach 会因 has(el) 早退，永远不再跟进
     state.graphs.delete(entry.el);
-    unrevivable.add(entry.el);
     nodes.delete(entry);
   }
 }
