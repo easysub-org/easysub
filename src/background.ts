@@ -1425,12 +1425,22 @@ async function startRecognition(msg: any, respond: () => void) {
 // 同一次导航不会重复注入。
 async function reinjectPageAudio(tabId: number, reason: string): Promise<void> {
   if (pipelineStatus !== 'Running' || sessionSource !== 'page' || captureTabId !== tabId) return;
-  // 去重：同一次导航会同时命中"onUpdated complete"与"端口断开"两条路，1.5s 内只做一次
+  // 去重：同一次导航会同时命中"onUpdated complete"与"端口断开"两条路，1.5s 内只做一次。
+  // （导航路径走 restartPageAudio，它复用 startPageAudioCapture 的注入段——那边有主帧
+  // 回退与 ignored 检测；本函数只服务端口断开兜底。内容脚本自身幂等（共享 state +
+  // 监听器去重 + running→scan），所以去重是"防重复求值"的优化，不是正确性依赖。）
   const now = Date.now();
   if (now - lastPageReinjectAt < 1500) return;
   lastPageReinjectAt = now;
   try {
-    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['page-audio.js'] });
+    // 与 startPageAudioCapture 同口径：所有帧整体注入失败（跨域帧受限/页面特殊）→
+    // 退化为只注主帧 —— 兜底路径恰恰是"导航路径不可用时的最后手段"，不能因某个
+    // 不可注入的子帧整体失败。
+    try {
+      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['page-audio.js'] });
+    } catch {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['page-audio.js'] });
+    }
     if (pipelineStatus !== 'Running' || sessionSource !== 'page' || captureTabId !== tabId) return;
     // 带会话代次（与 startPageAudioCapture 同口径）：不带的 START 不会推进内容脚本的
     // state.epoch —— 迟到的旧 STOP 重试会把它停掉（快速停止→开始竞态）。导航重注入
@@ -1438,8 +1448,15 @@ async function reinjectPageAudio(tabId: number, reason: string): Promise<void> {
     await chrome.tabs.sendMessage(tabId, { type: 'PAGE_AUDIO_START', epoch: sessionEpoch });
     logLine('info', 'app', `[页面采音] ${reason} → 已重新注入并恢复采集`);
   } catch (e: any) {
-    logLine('error', 'app', `[页面采音] ${reason} → 重注入失败: ${e?.message || e}`);
-    sendToPopup({ type: 'ERROR', message: `页面采音恢复失败: ${e?.message || e}` });
+    // 定向审查 P3：失败**不占用**去重窗口 —— 回滚时间戳，让下一次兜底（800ms 后的
+    // 端口断开/下一次导航）还能再试；否则一次瞬时失败（页面仍在加载/受限）会吃掉
+    // 全部后续恢复机会。
+    if (lastPageReinjectAt === now) lastPageReinjectAt = 0;
+    // 定向审查 P2：这条失败**不是**致命错误（会话本身是好的，音频这一页暂时采不到），
+    // 绝不能走 ERROR 通道 —— 面板对任何 ERROR 都 setStatus('Stopped')，而 bg 仍是
+    // Running，面板会"说谎"（显示已停止、停止键禁用），用户点开始还会在运行中重启
+    // 会话。只进日志缓冲（popup 关着时它是唯一留痕），与"发令失败不拆会话"同口径。
+    logLine('warn', 'app', `[页面采音] ${reason} → 重注入失败（会话继续，音频暂时采不到）: ${e?.message || e}`);
   }
 }
 
@@ -1833,8 +1850,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     // 断开，而 page 音源没有 MediaStream track 可 watch（tab/system 有 track ended 兜底）。
     // 一次调用同时覆盖"重新注入音频脚本"与"确保字幕层回来"（restartPageAudio 内部走
     // startPageAudioCapture 的守卫/重试/epoch 语义，是两版实现里更完整的一份）。
-    // 远端新增的"端口断开兜底重注入"（onDisconnect 侧，见 page-audio 端口监听器）与本
-    // complete 触发点由 1.5s 去重互斥，两条路径并存不重复注入。
+    // 注意：restartPageAudio 路径**不写** lastPageReinjectAt —— 内容脚本自身幂等（共享
+    // state + 监听器去重 + running→scan），800ms 后的端口断开兜底即使再注入一次也无害；
+    // 去重只用于限制同一函数连发的重复求值。
     void restartPageAudio(tabId);
     // 坑（独立审查 m3）：以前无条件 visible:true —— 用户"隐藏字幕"的选择会在页面导航后
     // 被静默撤销，而 storage 里的 overlayVisible 仍是 false（勾选态与实际显示分叉）。
